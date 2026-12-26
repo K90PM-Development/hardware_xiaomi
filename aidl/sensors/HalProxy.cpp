@@ -66,7 +66,7 @@ int32_t setSubHalIndex(int32_t sensorHandle, size_t subHalIndex) {
  * @return The subhal index.
  */
 size_t extractSubHalIndex(int32_t sensorHandle) {
-    return static_cast<size_t>(sensorHandle >> kBitsAfterSubHalIndex);
+    return static_cast<size_t>(static_cast<uint32_t>(sensorHandle) >> kBitsAfterSubHalIndex);
 }
 
 /**
@@ -133,6 +133,12 @@ HalProxy::HalProxy(std::vector<ISensorsSubHalV2_0*>& subHalList,
 
 HalProxy::~HalProxy() {
     stopThreads();
+    if (mEventQueueFlag != nullptr) {
+        EventFlag::deleteEventFlag(&mEventQueueFlag);
+    }
+    if (mWakelockQueueFlag != nullptr) {
+        EventFlag::deleteEventFlag(&mWakelockQueueFlag);
+    }
 }
 
 Return<void> HalProxy::getSensorsList_2_1(ISensorsV2_1::getSensorsList_2_1_cb _hidl_cb) {
@@ -190,18 +196,24 @@ Return<Result> HalProxy::initialize_2_1(
         const ::android::hardware::MQDescriptorSync<V2_1::Event>& eventQueueDescriptor,
         const ::android::hardware::MQDescriptorSync<uint32_t>& wakeLockDescriptor,
         const sp<V2_1::ISensorsCallback>& sensorsCallback) {
-    sp<ISensorsCallbackWrapperBase> dynamicCallback =
-            new ISensorsCallbackWrapperV2_1(sensorsCallback);
+    if (!sensorsCallback) {
+        return Result::BAD_VALUE;
+    }
 
     // Create the Event FMQ from the eventQueueDescriptor. Reset the read/write positions.
     auto eventQueue =
             std::make_unique<EventMessageQueueV2_1>(eventQueueDescriptor, true /* resetPointers */);
-    std::unique_ptr<EventMessageQueueWrapperBase> queue =
-            std::make_unique<EventMessageQueueWrapperV2_1>(eventQueue);
-
     // Create the Wake Lock FMQ from the wakeLockDescriptor. Reset the read/write positions.
     auto hidlWakeLockQueue =
             std::make_unique<WakeLockMessageQueue>(wakeLockDescriptor, true /* resetPointers */);
+    if (!eventQueue->isValid() || !hidlWakeLockQueue->isValid()) {
+        return Result::BAD_VALUE;
+    }
+
+    sp<ISensorsCallbackWrapperBase> dynamicCallback =
+            new ISensorsCallbackWrapperV2_1(sensorsCallback);
+    std::unique_ptr<EventMessageQueueWrapperBase> queue =
+            std::make_unique<EventMessageQueueWrapperV2_1>(eventQueue);
     std::unique_ptr<WakeLockMessageQueueWrapperBase> wakeLockQueue =
             std::make_unique<WakeLockMessageQueueWrapperHidl>(hidlWakeLockQueue);
 
@@ -212,18 +224,24 @@ Return<Result> HalProxy::initialize(
         const ::android::hardware::MQDescriptorSync<V1_0::Event>& eventQueueDescriptor,
         const ::android::hardware::MQDescriptorSync<uint32_t>& wakeLockDescriptor,
         const sp<V2_0::ISensorsCallback>& sensorsCallback) {
-    sp<ISensorsCallbackWrapperBase> dynamicCallback =
-            new ISensorsCallbackWrapperV2_0(sensorsCallback);
+    if (!sensorsCallback) {
+        return Result::BAD_VALUE;
+    }
 
     // Create the Event FMQ from the eventQueueDescriptor. Reset the read/write positions.
     auto eventQueue =
             std::make_unique<EventMessageQueueV2_0>(eventQueueDescriptor, true /* resetPointers */);
-    std::unique_ptr<EventMessageQueueWrapperBase> queue =
-            std::make_unique<EventMessageQueueWrapperV1_0>(eventQueue);
-
     // Create the Wake Lock FMQ from the wakeLockDescriptor. Reset the read/write positions.
     auto hidlWakeLockQueue =
             std::make_unique<WakeLockMessageQueue>(wakeLockDescriptor, true /* resetPointers */);
+    if (!eventQueue->isValid() || !hidlWakeLockQueue->isValid()) {
+        return Result::BAD_VALUE;
+    }
+
+    sp<ISensorsCallbackWrapperBase> dynamicCallback =
+            new ISensorsCallbackWrapperV2_0(sensorsCallback);
+    std::unique_ptr<EventMessageQueueWrapperBase> queue =
+            std::make_unique<EventMessageQueueWrapperV1_0>(eventQueue);
     std::unique_ptr<WakeLockMessageQueueWrapperBase> wakeLockQueue =
             std::make_unique<WakeLockMessageQueueWrapperHidl>(hidlWakeLockQueue);
 
@@ -234,7 +252,12 @@ Return<Result> HalProxy::initializeCommon(
         std::unique_ptr<EventMessageQueueWrapperBase>& eventQueue,
         std::unique_ptr<WakeLockMessageQueueWrapperBase>& wakeLockQueue,
         const sp<ISensorsCallbackWrapperBase>& sensorsCallback) {
+    std::lock_guard<std::mutex> lock(mInitMutex);
     Result result = Result::OK;
+
+    if (!sensorsCallback || !eventQueue || !wakeLockQueue) {
+        return Result::BAD_VALUE;
+    }
 
     stopThreads();
     resetSharedWakelock();
@@ -244,11 +267,17 @@ Return<Result> HalProxy::initializeCommon(
     disableAllSensors();
 
     // Clears the queue if any events were pending write before.
-    mPendingWriteEventsQueue = std::queue<std::pair<std::vector<V2_1::Event>, size_t>>();
-    mSizePendingWriteEventsQueue = 0;
+    {
+        std::lock_guard<std::mutex> queueLock(mEventQueueWriteMutex);
+        mPendingWriteEventsQueue = std::queue<std::pair<std::vector<V2_1::Event>, size_t>>();
+        mSizePendingWriteEventsQueue = 0;
+    }
 
     // Clears previously connected dynamic sensors
-    mDynamicSensors.clear();
+    {
+        std::lock_guard<std::mutex> dynamicSensorsLock(mDynamicSensorsMutex);
+        mDynamicSensors.clear();
+    }
 
     mDynamicSensorsCallback = sensorsCallback;
 
@@ -265,14 +294,16 @@ Return<Result> HalProxy::initializeCommon(
     if (mWakelockQueueFlag != nullptr) {
         EventFlag::deleteEventFlag(&mWakelockQueueFlag);
     }
-    if (EventFlag::createEventFlag(mEventQueue->getEventFlagWord(), &mEventQueueFlag) != OK) {
-        result = Result::BAD_VALUE;
+    if (mEventQueue->getEventFlagWord() == nullptr ||
+        EventFlag::createEventFlag(mEventQueue->getEventFlagWord(), &mEventQueueFlag) != OK) {
+        EventFlag::deleteEventFlag(&mEventQueueFlag);
+        return Result::BAD_VALUE;
     }
-    if (EventFlag::createEventFlag(mWakeLockQueue->getEventFlagWord(), &mWakelockQueueFlag) != OK) {
-        result = Result::BAD_VALUE;
-    }
-    if (!mDynamicSensorsCallback || !mEventQueue || !mWakeLockQueue || mEventQueueFlag == nullptr) {
-        result = Result::BAD_VALUE;
+    if (mWakeLockQueue->getEventFlagWord() == nullptr ||
+        EventFlag::createEventFlag(mWakeLockQueue->getEventFlagWord(), &mWakelockQueueFlag) != OK) {
+        EventFlag::deleteEventFlag(&mEventQueueFlag);
+        EventFlag::deleteEventFlag(&mWakelockQueueFlag);
+        return Result::BAD_VALUE;
     }
 
     mThreadsRun.store(true);
@@ -364,6 +395,10 @@ Return<void> HalProxy::configDirectReport(int32_t sensorHandle, int32_t channelH
     } else {
         // -1 denotes all sensors should be disabled
         if (sensorHandle != -1) {
+            if (!isSubHalIndexValid(sensorHandle)) {
+                _hidl_cb(Result::BAD_VALUE, -1 /* reportToken */);
+                return Return<void>();
+            }
             sensorHandle = clearSubHalIndex(sensorHandle);
         }
         mDirectChannelSubHal->configDirectReport(sensorHandle, channelHandle, rate, _hidl_cb);
@@ -384,22 +419,49 @@ Return<void> HalProxy::debug(const hidl_handle& fd, const hidl_vec<hidl_string>&
     stream << "Internal values:" << std::endl;
     stream << "  Threads are running: " << (mThreadsRun.load() ? "true" : "false") << std::endl;
     int64_t now = getTimeNow();
-    stream << "  Wakelock timeout start time: " << msFromNs(now - mWakelockTimeoutStartTime)
+    int64_t wakelockTimeoutStartTime;
+    int64_t wakelockTimeoutResetTime;
+    size_t wakelockRefCount;
+    {
+        std::lock_guard<std::recursive_mutex> wakelockLock(mWakelockMutex);
+        wakelockTimeoutStartTime = mWakelockTimeoutStartTime;
+        wakelockTimeoutResetTime = mWakelockTimeoutResetTime;
+        wakelockRefCount = mWakelockRefCount;
+    }
+    stream << "  Wakelock timeout start time: " << msFromNs(now - wakelockTimeoutStartTime)
            << " ms ago" << std::endl;
-    stream << "  Wakelock timeout reset time: " << msFromNs(now - mWakelockTimeoutResetTime)
+    stream << "  Wakelock timeout reset time: " << msFromNs(now - wakelockTimeoutResetTime)
            << " ms ago" << std::endl;
     // TODO(b/142969448): Add logging for history of wakelock acquisition per subhal.
-    stream << "  Wakelock ref count: " << mWakelockRefCount << std::endl;
-    stream << "  # of events on pending write writes queue: " << mSizePendingWriteEventsQueue
+    stream << "  Wakelock ref count: " << wakelockRefCount << std::endl;
+    size_t sizePendingWriteEventsQueue;
+    size_t mostEventsObservedPendingWriteEventsQueue;
+    bool pendingWriteQueueEmpty;
+    size_t frontQueueSize = 0;
+    {
+        std::lock_guard<std::mutex> queueLock(mEventQueueWriteMutex);
+        sizePendingWriteEventsQueue = mSizePendingWriteEventsQueue;
+        mostEventsObservedPendingWriteEventsQueue = mMostEventsObservedPendingWriteEventsQueue;
+        pendingWriteQueueEmpty = mPendingWriteEventsQueue.empty();
+        if (!pendingWriteQueueEmpty) {
+            frontQueueSize = mPendingWriteEventsQueue.front().first.size();
+        }
+    }
+    stream << "  # of events on pending write writes queue: " << sizePendingWriteEventsQueue
            << std::endl;
     stream << " Most events seen on pending write events queue: "
-           << mMostEventsObservedPendingWriteEventsQueue << std::endl;
-    if (!mPendingWriteEventsQueue.empty()) {
-        stream << "  Size of events list on front of pending writes queue: "
-               << mPendingWriteEventsQueue.front().first.size() << std::endl;
+           << mostEventsObservedPendingWriteEventsQueue << std::endl;
+    if (!pendingWriteQueueEmpty) {
+        stream << "  Size of events list on front of pending writes queue: " << frontQueueSize
+               << std::endl;
     }
     stream << "  # of non-dynamic sensors across all subhals: " << mSensors.size() << std::endl;
-    stream << "  # of dynamic sensors across all subhals: " << mDynamicSensors.size() << std::endl;
+    size_t numDynamicSensors;
+    {
+        std::lock_guard<std::mutex> dynamicSensorsLock(mDynamicSensorsMutex);
+        numDynamicSensors = mDynamicSensors.size();
+    }
+    stream << "  # of dynamic sensors across all subhals: " << numDynamicSensors << std::endl;
     stream << "SubHals (" << mSubHalList.size() << "):" << std::endl;
     for (auto& subHal : mSubHalList) {
         stream << "  Name: " << subHal->getName() << std::endl;
@@ -429,7 +491,9 @@ Return<void> HalProxy::onDynamicSensorsConnected(const hidl_vec<SensorInfo>& dyn
             }
         }
     }
-    mDynamicSensorsCallback->onDynamicSensorsConnected(sensors);
+    if (mDynamicSensorsCallback != nullptr) {
+        mDynamicSensorsCallback->onDynamicSensorsConnected(sensors);
+    }
     return Return<void>();
 }
 
@@ -451,7 +515,9 @@ Return<void> HalProxy::onDynamicSensorsDisconnected(
             }
         }
     }
-    mDynamicSensorsCallback->onDynamicSensorsDisconnected(sensorHandles);
+    if (mDynamicSensorsCallback != nullptr) {
+        mDynamicSensorsCallback->onDynamicSensorsDisconnected(sensorHandles);
+    }
     return Return<void>();
 }
 
@@ -462,23 +528,30 @@ void HalProxy::initializeSubHalListFromConfigFile(const char* configFileName) {
     } else {
         std::string subHalLibraryFile;
         while (subHalConfigStream >> subHalLibraryFile) {
+            if (mSubHalList.size() >= 128) {
+                ALOGW("Reached maximum number of subHals (128); ignoring %s",
+                      subHalLibraryFile.c_str());
+                break;
+            }
             void* handle = getHandleForSubHalSharedObject(subHalLibraryFile);
             if (handle == nullptr) {
                 ALOGE("dlopen failed for library: %s", subHalLibraryFile.c_str());
             } else {
+                bool loaded = false;
                 SensorsHalGetSubHalFunc* sensorsHalGetSubHalPtr =
                         (SensorsHalGetSubHalFunc*)dlsym(handle, "sensorsHalGetSubHal");
                 if (sensorsHalGetSubHalPtr != nullptr) {
                     std::function<SensorsHalGetSubHalFunc> sensorsHalGetSubHal =
                             *sensorsHalGetSubHalPtr;
-                    uint32_t version;
+                    uint32_t version = 0;
                     ISensorsSubHalV2_0* subHal = sensorsHalGetSubHal(&version);
-                    if (version != SUB_HAL_2_0_VERSION) {
-                        ALOGE("SubHal version was not 2.0 for library: %s",
+                    if (subHal == nullptr || version != SUB_HAL_2_0_VERSION) {
+                        ALOGE("SubHal version was not 2.0 or returned null for library: %s",
                               subHalLibraryFile.c_str());
                     } else {
                         ALOGV("Loaded SubHal from library: %s", subHalLibraryFile.c_str());
                         mSubHalList.push_back(std::make_unique<SubHalWrapperV2_0>(subHal));
+                        loaded = true;
                     }
                 } else {
                     SensorsHalGetSubHalV2_1Func* getSubHalV2_1Ptr =
@@ -490,16 +563,20 @@ void HalProxy::initializeSubHalListFromConfigFile(const char* configFileName) {
                     } else {
                         std::function<SensorsHalGetSubHalV2_1Func> sensorsHalGetSubHal_2_1 =
                                 *getSubHalV2_1Ptr;
-                        uint32_t version;
+                        uint32_t version = 0;
                         ISensorsSubHalV2_1* subHal = sensorsHalGetSubHal_2_1(&version);
-                        if (version != SUB_HAL_2_1_VERSION) {
-                            ALOGE("SubHal version was not 2.1 for library: %s",
+                        if (subHal == nullptr || version != SUB_HAL_2_1_VERSION) {
+                            ALOGE("SubHal version was not 2.1 or returned null for library: %s",
                                   subHalLibraryFile.c_str());
                         } else {
                             ALOGV("Loaded SubHal from library: %s", subHalLibraryFile.c_str());
                             mSubHalList.push_back(std::make_unique<SubHalWrapperV2_1>(subHal));
+                            loaded = true;
                         }
                     }
+                }
+                if (!loaded) {
+                    dlclose(handle);
                 }
             }
         }
@@ -606,6 +683,10 @@ void HalProxy::handlePendingWrites() {
             size_t numWakeupEvents = mPendingWriteEventsQueue.front().second;
             size_t eventQueueSize = mEventQueue->getQuantumCount();
             size_t numToWrite = std::min(pendingWriteEvents.size(), eventQueueSize);
+            size_t numWakeupEventsToWrite =
+                    (numWakeupEvents > 0 && pendingWriteEvents.size() > eventQueueSize)
+                            ? countNumWakeupEvents(pendingWriteEvents, numToWrite)
+                            : numWakeupEvents;
             lock.unlock();
             if (!mEventQueue->writeBlocking(
                         pendingWriteEvents.data(), numToWrite,
@@ -614,13 +695,8 @@ void HalProxy::handlePendingWrites() {
                         kPendingWriteTimeoutNs, mEventQueueFlag)) {
                 ALOGE("Dropping %zu events after blockingWrite failed (is system_server running?).",
                       numToWrite);
-                if (numWakeupEvents > 0) {
-                    if (pendingWriteEvents.size() > eventQueueSize) {
-                        decrementRefCountAndMaybeReleaseWakelock(
-                                countNumWakeupEvents(pendingWriteEvents, eventQueueSize));
-                    } else {
-                        decrementRefCountAndMaybeReleaseWakelock(numWakeupEvents);
-                    }
+                if (numWakeupEventsToWrite > 0) {
+                    decrementRefCountAndMaybeReleaseWakelock(numWakeupEventsToWrite);
                 }
             }
             lock.lock();
@@ -630,6 +706,8 @@ void HalProxy::handlePendingWrites() {
                 // all the events ahead of it down to fill gap off array at front after the erase.
                 pendingWriteEvents.erase(pendingWriteEvents.begin(),
                                          pendingWriteEvents.begin() + eventQueueSize);
+                mPendingWriteEventsQueue.front().second -=
+                        std::min(mPendingWriteEventsQueue.front().second, numWakeupEventsToWrite);
             } else {
                 mPendingWriteEventsQueue.pop();
             }
@@ -680,7 +758,10 @@ bool HalProxy::sharedWakelockDidTimeout(int64_t* timeLeft) {
 
 void HalProxy::resetSharedWakelock() {
     std::lock_guard<std::recursive_mutex> lockGuard(mWakelockMutex);
-    decrementRefCountAndMaybeReleaseWakelock(mWakelockRefCount);
+    if (mWakelockRefCount > 0) {
+        mWakelockRefCount = 0;
+        release_wake_lock(kWakelockName);
+    }
     mWakelockTimeoutResetTime = getTimeNow();
 }
 
@@ -688,8 +769,12 @@ void HalProxy::postEventsToMessageQueue(const std::vector<Event>& events, size_t
                                         V2_0::implementation::ScopedWakelock wakelock) {
     size_t numToWrite = 0;
     std::lock_guard<std::mutex> lock(mEventQueueWriteMutex);
-    if (wakelock.isLocked()) {
-        incrementRefCountAndMaybeAcquireWakelock(numWakeupEvents);
+    if (mEventQueue == nullptr || mEventQueueFlag == nullptr) {
+        return;
+    }
+    int64_t timeoutStart = -1;
+    if (wakelock.isLocked() && numWakeupEvents > 0) {
+        incrementRefCountAndMaybeAcquireWakelock(numWakeupEvents, &timeoutStart);
     }
     if (mPendingWriteEventsQueue.empty()) {
         numToWrite = std::min(events.size(), mEventQueue->availableToWrite());
@@ -704,20 +789,29 @@ void HalProxy::postEventsToMessageQueue(const std::vector<Event>& events, size_t
         }
     }
     size_t numLeft = events.size() - numToWrite;
-    if (numToWrite < events.size() &&
-        mSizePendingWriteEventsQueue + numLeft <= kMaxSizePendingWriteEventsQueue) {
+    if (numLeft > 0) {
         std::vector<Event> eventsLeft(events.begin() + numToWrite, events.end());
-        mPendingWriteEventsQueue.push({eventsLeft, numWakeupEvents});
-        mSizePendingWriteEventsQueue += numLeft;
-        mMostEventsObservedPendingWriteEventsQueue =
-                std::max(mMostEventsObservedPendingWriteEventsQueue, mSizePendingWriteEventsQueue);
-        mEventQueueWriteCV.notify_one();
+        size_t numWakeupEventsLeft =
+                wakelock.isLocked() ? countNumWakeupEvents(eventsLeft, eventsLeft.size()) : 0;
+        if (mSizePendingWriteEventsQueue + numLeft <= kMaxSizePendingWriteEventsQueue) {
+            mPendingWriteEventsQueue.push({std::move(eventsLeft), numWakeupEventsLeft});
+            mSizePendingWriteEventsQueue += numLeft;
+            mMostEventsObservedPendingWriteEventsQueue =
+                    std::max(mMostEventsObservedPendingWriteEventsQueue,
+                             mSizePendingWriteEventsQueue);
+            mEventQueueWriteCV.notify_one();
+        } else {
+            ALOGE("Dropping %zu events because pending write queue is full.", numLeft);
+            if (wakelock.isLocked() && numWakeupEventsLeft > 0) {
+                decrementRefCountAndMaybeReleaseWakelock(numWakeupEventsLeft, timeoutStart);
+            }
+        }
     }
 }
 
 bool HalProxy::incrementRefCountAndMaybeAcquireWakelock(size_t delta,
                                                         int64_t* timeoutStart /* = nullptr */) {
-    if (!mThreadsRun.load()) return false;
+    if (delta == 0 || !mThreadsRun.load()) return false;
     std::lock_guard<std::recursive_mutex> lockGuard(mWakelockMutex);
     if (mWakelockRefCount == 0) {
         acquire_wake_lock(PARTIAL_WAKE_LOCK, kWakelockName);
@@ -772,9 +866,19 @@ bool HalProxy::isSubHalIndexValid(int32_t sensorHandle) {
 
 size_t HalProxy::countNumWakeupEvents(const std::vector<Event>& events, size_t n) {
     size_t numWakeupEvents = 0;
-    for (size_t i = 0; i < n; i++) {
+    std::lock_guard<std::mutex> dynamicSensorsLock(mDynamicSensorsMutex);
+    for (size_t i = 0; i < n && i < events.size(); i++) {
         int32_t sensorHandle = events[i].sensorHandle;
-        if (mSensors[sensorHandle].flags & static_cast<uint32_t>(V1_0::SensorFlagBits::WAKE_UP)) {
+        auto it = mSensors.find(sensorHandle);
+        if (it != mSensors.end()) {
+            if (it->second.flags & static_cast<uint32_t>(V1_0::SensorFlagBits::WAKE_UP)) {
+                numWakeupEvents++;
+            }
+            continue;
+        }
+        auto dynIt = mDynamicSensors.find(sensorHandle);
+        if (dynIt != mDynamicSensors.end() &&
+            (dynIt->second.flags & static_cast<uint32_t>(V1_0::SensorFlagBits::WAKE_UP))) {
             numWakeupEvents++;
         }
     }
