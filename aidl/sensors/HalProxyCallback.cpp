@@ -43,18 +43,18 @@ void HalProxyCallbackBase::postEvents(const std::vector<V2_1::Event>& events,
     if (events.empty() || !mCallback->areThreadsRunning()) return;
     size_t numWakeupEvents;
     std::vector<V2_1::Event> processedEvents = processEvents(events, &numWakeupEvents);
+    if (processedEvents.empty()) {
+        return;
+    }
     if (numWakeupEvents > 0) {
         ALOG_ASSERT(wakelock.isLocked(),
                     "Wakeup events posted while wakelock unlocked for subhal"
                     " w/ index %" PRId32 ".",
                     mSubHalIndex);
+        mCallback->postEventsToMessageQueue(processedEvents, numWakeupEvents, std::move(wakelock));
     } else {
-        ALOG_ASSERT(!wakelock.isLocked(),
-                    "No Wakeup events posted but wakelock locked for subhal"
-                    " w/ index %" PRId32 ".",
-                    mSubHalIndex);
+        mCallback->postEventsToMessageQueue(processedEvents, 0, createScopedWakelock(false));
     }
-    mCallback->postEventsToMessageQueue(processedEvents, numWakeupEvents, std::move(wakelock));
 }
 
 ScopedWakelock HalProxyCallbackBase::createScopedWakelock(bool lock) {
