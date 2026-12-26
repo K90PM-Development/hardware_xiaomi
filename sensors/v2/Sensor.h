@@ -21,8 +21,8 @@
 #include <poll.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <condition_variable>
-#include <fstream>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -56,7 +56,8 @@ class Sensor {
     void start();
 
     const SensorInfo& getSensorInfo() const;
-    virtual void batch(int32_t samplingPeriodNs);
+    virtual bool isValid() const { return true; }
+    virtual void batch(int64_t samplingPeriodNs);
     virtual void activate(bool enable);
     virtual Result flush();
 
@@ -90,7 +91,7 @@ class OneShotSensor : public Sensor {
   public:
     OneShotSensor(int32_t sensorHandle, ISensorsEventCallback* callback);
 
-    virtual void batch(int32_t /* samplingPeriodNs */) override {}
+    virtual void batch(int64_t /* samplingPeriodNs */) override {}
 
     virtual Result flush() override { return Result::BAD_VALUE; }
 };
@@ -103,6 +104,7 @@ class SysfsPollingOneShotSensor : public OneShotSensor {
                               SensorType type);
     virtual ~SysfsPollingOneShotSensor() override;
 
+    virtual bool isValid() const override;
     virtual void activate(bool enable) override;
     virtual void activate(bool enable, bool notify, bool lock);
     virtual void writeEnable(bool enable);
@@ -114,8 +116,6 @@ class SysfsPollingOneShotSensor : public OneShotSensor {
   protected:
     virtual void run() override;
 
-    std::ofstream mEnableStream;
-
   private:
     void interruptPoll();
 
@@ -123,7 +123,6 @@ class SysfsPollingOneShotSensor : public OneShotSensor {
     int mWaitPipeFd[2];
     int mPollFd;
     std::string mEnablePath;
-    std::once_flag mEnableOpenOnce;
 };
 
 class DoubleTapSensor : public SysfsPollingOneShotSensor {
@@ -156,7 +155,9 @@ class UdfpsSensor : public SysfsPollingOneShotSensor {
                   "/sys/class/touch/touch_dev/fod_longpress_gesture_enabled", "UDFPS Sensor",
                   "org.lineageos.sensor.udfps",
                   static_cast<SensorType>(static_cast<int32_t>(SensorType::DEVICE_PRIVATE_BASE) +
-                                          3)) {}
+                                          3)),
+          mScreenX(0),
+          mScreenY(0) {}
     virtual void fillEventData(Event& event);
     virtual bool readFd(const int fd);
 
