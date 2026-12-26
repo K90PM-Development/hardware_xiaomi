@@ -39,16 +39,20 @@ struct single_tap_context_t {
 };
 static int single_tap_read_line(int fd, char* buf, size_t len) {
     int rc;
+    if (len == 0) {
+        return -EINVAL;
+    }
     rc = lseek(fd, 0, SEEK_SET);
     if (rc < 0) {
         ALOGE("Failed to seek: %d", -errno);
         return rc;
     }
-    rc = read(fd, buf, len);
+    rc = read(fd, buf, len - 1);
     if (rc < 0) {
         ALOGE("Failed to read: %d", -errno);
         return rc;
     }
+    buf[rc] = '\0';
     return rc;
 }
 static int single_tap_read_state(int fd) {
@@ -74,6 +78,11 @@ static int single_tap_wait_event(int fd, int timeout) {
     do {
         rc = poll(&fds, 1, timeout);
     } while (rc < 0 && errno == EINTR);
+    if (rc > 0 && (fds.revents & (POLLHUP | POLLNVAL)) != 0) {
+        ALOGE("Poll fd closed or invalid: revents=0x%x", fds.revents);
+        errno = EIO;
+        return -1;
+    }
     return rc;
 }
 static void single_tap_flush_events(int fd) {
@@ -96,7 +105,16 @@ static int single_tap_activate(struct sensors_poll_device_t* dev, int handle, in
     if (!ctx || handle) {
         return -EINVAL;
     }
-    write(ctx->fd_enable, enabled ? "1" : "0", 1);
+    if (lseek(ctx->fd_enable, 0, SEEK_SET) < 0) {
+        ALOGE("Failed to seek single_tap_enable: %d", -errno);
+        return -errno;
+    }
+    ssize_t rc = write(ctx->fd_enable, enabled ? "1" : "0", 1);
+    if (rc != 1) {
+        int err = rc < 0 ? errno : EIO;
+        ALOGE("Failed to write single_tap_enable: %d", -err);
+        return -err;
+    }
     // Flush any pending events
     if (enabled) single_tap_flush_events(ctx->fd);
     return 0;
@@ -168,6 +186,7 @@ static int open_sensors(const struct hw_module_t* module, const char* /* name */
     ctx->fd_enable = open(single_tap_enabled_path, O_WRONLY);
     if (ctx->fd_enable < 0) {
         ALOGE("Failed to open single_tap_enable: %d", -errno);
+        close(ctx->fd);
         delete ctx;
         return -ENODEV;
     } else {
