@@ -47,6 +47,7 @@ class CameraSource {
     std::string mCameraId;
     int mSensorOrientation = 270;
 
+    std::mutex mPreviewMutex;
     ANativeWindow* mPreview = nullptr;
     ACameraDevice* mDevice = nullptr;
     AImageReader* mReader = nullptr;

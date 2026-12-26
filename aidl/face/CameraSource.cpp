@@ -34,7 +34,13 @@ CameraSource::~CameraSource() {
 
 bool CameraSource::findFrontCamera() {
     if (!mCameraId.empty()) return true;
-    if (!mManager) mManager = ACameraManager_create();
+    if (!mManager) {
+        mManager = ACameraManager_create();
+        if (!mManager) {
+            LOG(ERROR) << "Failed to create camera manager";
+            return false;
+        }
+    }
 
     ACameraIdList* ids = nullptr;
     if (ACameraManager_getCameraIdList(mManager, &ids) != ACAMERA_OK) {
@@ -79,7 +85,10 @@ void CameraSource::onImageAvailable(void* context, AImageReader* reader) {
     AImage_delete(image);
     if (!ok) return;
 
-    if (self->mPreview) self->renderPreview(nv21);
+    {
+        std::lock_guard previewLock(self->mPreviewMutex);
+        if (self->mPreview) self->renderPreview(nv21);
+    }
 
     std::lock_guard lock(self->mMutex);
     self->mFrame = std::move(nv21);
@@ -89,8 +98,14 @@ void CameraSource::onImageAvailable(void* context, AImageReader* reader) {
 
 // Draws a mirrored, upright, center cropped square, like a selfie camera preview.
 void CameraSource::renderPreview(const std::vector<uint8_t>& nv21) {
-    ANativeWindow_Buffer buffer;
+    if (!mPreview || nv21.size() < static_cast<size_t>(kWidth) * kHeight * 3 / 2) return;
+    ANativeWindow_Buffer buffer{};
     if (ANativeWindow_lock(mPreview, &buffer, nullptr) != 0) return;
+    if (!buffer.bits || buffer.width < kPreviewSize || buffer.height < kPreviewSize ||
+        buffer.stride < kPreviewSize) {
+        ANativeWindow_unlockAndPost(mPreview);
+        return;
+    }
 
     const int rotation = (360 - mSensorOrientation % 360) % 360;
     const int rotatedWidth = rotation % 180 ? kHeight : kWidth;
@@ -154,6 +169,7 @@ bool CameraSource::start(ANativeWindow* preview) {
         ANativeWindow_acquire(preview);
         ANativeWindow_setBuffersGeometry(preview, kPreviewSize, kPreviewSize,
                                          AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM);
+        std::lock_guard previewLock(mPreviewMutex);
         mPreview = preview;
     }
 
@@ -184,16 +200,28 @@ bool CameraSource::start(ANativeWindow* preview) {
         return false;
     }
     AImageReader_ImageListener listener = {.context = this, .onImageAvailable = onImageAvailable};
-    AImageReader_setImageListener(mReader, &listener);
+    if (AImageReader_setImageListener(mReader, &listener) != AMEDIA_OK) {
+        LOG(ERROR) << "Failed to set image listener";
+        stop();
+        return false;
+    }
 
     ANativeWindow* readerWindow = nullptr;
-    AImageReader_getWindow(mReader, &readerWindow);
-    ACaptureSessionOutputContainer_create(&mOutputs);
-    ACaptureSessionOutput_create(readerWindow, &mSessionOutput);
-    ACaptureSessionOutputContainer_add(mOutputs, mSessionOutput);
-    ACameraDevice_createCaptureRequest(mDevice, TEMPLATE_PREVIEW, &mRequest);
-    ACameraOutputTarget_create(readerWindow, &mTarget);
-    ACaptureRequest_addTarget(mRequest, mTarget);
+    if (AImageReader_getWindow(mReader, &readerWindow) != AMEDIA_OK || !readerWindow) {
+        LOG(ERROR) << "Failed to get image reader window";
+        stop();
+        return false;
+    }
+    if (ACaptureSessionOutputContainer_create(&mOutputs) != ACAMERA_OK || !mOutputs ||
+        ACaptureSessionOutput_create(readerWindow, &mSessionOutput) != ACAMERA_OK ||
+        !mSessionOutput || ACaptureSessionOutputContainer_add(mOutputs, mSessionOutput) != ACAMERA_OK ||
+        ACameraDevice_createCaptureRequest(mDevice, TEMPLATE_PREVIEW, &mRequest) != ACAMERA_OK ||
+        !mRequest || ACameraOutputTarget_create(readerWindow, &mTarget) != ACAMERA_OK || !mTarget ||
+        ACaptureRequest_addTarget(mRequest, mTarget) != ACAMERA_OK) {
+        LOG(ERROR) << "Failed to configure capture session";
+        stop();
+        return false;
+    }
 
     ACameraCaptureSession_stateCallbacks sessionCallbacks = {
             .onClosed = [](void*, ACameraCaptureSession*) {},
@@ -228,26 +256,41 @@ void CameraSource::stop() {
         mDevice = nullptr;
     }
     if (mRequest) {
-        ACaptureRequest_removeTarget(mRequest, mTarget);
-        ACameraOutputTarget_free(mTarget);
+        if (mTarget) {
+            ACaptureRequest_removeTarget(mRequest, mTarget);
+            ACameraOutputTarget_free(mTarget);
+            mTarget = nullptr;
+        }
         ACaptureRequest_free(mRequest);
-        mTarget = nullptr;
         mRequest = nullptr;
+    } else if (mTarget) {
+        ACameraOutputTarget_free(mTarget);
+        mTarget = nullptr;
     }
     if (mOutputs) {
-        ACaptureSessionOutputContainer_remove(mOutputs, mSessionOutput);
-        ACaptureSessionOutput_free(mSessionOutput);
+        if (mSessionOutput) {
+            ACaptureSessionOutputContainer_remove(mOutputs, mSessionOutput);
+            ACaptureSessionOutput_free(mSessionOutput);
+            mSessionOutput = nullptr;
+        }
         ACaptureSessionOutputContainer_free(mOutputs);
-        mSessionOutput = nullptr;
         mOutputs = nullptr;
+    } else if (mSessionOutput) {
+        ACaptureSessionOutput_free(mSessionOutput);
+        mSessionOutput = nullptr;
     }
     if (mReader) {
         AImageReader_delete(mReader);
         mReader = nullptr;
     }
-    if (mPreview) {
-        ANativeWindow_release(mPreview);
+    ANativeWindow* preview = nullptr;
+    {
+        std::lock_guard previewLock(mPreviewMutex);
+        preview = mPreview;
         mPreview = nullptr;
+    }
+    if (preview) {
+        ANativeWindow_release(preview);
     }
 }
 
@@ -275,19 +318,33 @@ bool CameraSource::copyImage(AImage* image, std::vector<uint8_t>* nv21) {
     AImage_getHeight(image, &height);
     if (width != kWidth || height != kHeight) return false;
 
-    uint8_t *y, *u, *v;
-    int yLen, uLen, vLen;
-    int32_t yStride, uvStride, uvPixelStride;
+    uint8_t *y = nullptr, *u = nullptr, *v = nullptr;
+    int yLen = 0, uLen = 0, vLen = 0;
+    int32_t yStride = 0, uStride = 0, vStride = 0, uPixelStride = 0, vPixelStride = 0;
     if (AImage_getPlaneData(image, 0, &y, &yLen) != AMEDIA_OK ||
         AImage_getPlaneData(image, 1, &u, &uLen) != AMEDIA_OK ||
-        AImage_getPlaneData(image, 2, &v, &vLen) != AMEDIA_OK) {
+        AImage_getPlaneData(image, 2, &v, &vLen) != AMEDIA_OK ||
+        AImage_getPlaneRowStride(image, 0, &yStride) != AMEDIA_OK ||
+        AImage_getPlaneRowStride(image, 1, &uStride) != AMEDIA_OK ||
+        AImage_getPlaneRowStride(image, 2, &vStride) != AMEDIA_OK ||
+        AImage_getPlanePixelStride(image, 1, &uPixelStride) != AMEDIA_OK ||
+        AImage_getPlanePixelStride(image, 2, &vPixelStride) != AMEDIA_OK) {
         return false;
     }
-    AImage_getPlaneRowStride(image, 0, &yStride);
-    AImage_getPlaneRowStride(image, 1, &uvStride);
-    AImage_getPlanePixelStride(image, 1, &uvPixelStride);
+    if (!y || !u || !v || yStride < width || uStride <= 0 || vStride <= 0 ||
+        uPixelStride <= 0 || vPixelStride <= 0) {
+        return false;
+    }
+    const int64_t requiredY = static_cast<int64_t>(height - 1) * yStride + width;
+    const int64_t requiredU = static_cast<int64_t>(height / 2 - 1) * uStride +
+                              static_cast<int64_t>(width / 2 - 1) * uPixelStride + 1;
+    const int64_t requiredV = static_cast<int64_t>(height / 2 - 1) * vStride +
+                              static_cast<int64_t>(width / 2 - 1) * vPixelStride + 1;
+    if (yLen < requiredY || uLen < requiredU || vLen < requiredV) {
+        return false;
+    }
 
-    nv21->resize(width * height * 3 / 2);
+    nv21->resize(static_cast<size_t>(width) * height * 3 / 2);
     uint8_t* dst = nv21->data();
     for (int row = 0; row < height; row++) {
         memcpy(dst + row * width, y + row * yStride, width);
@@ -295,11 +352,11 @@ bool CameraSource::copyImage(AImage* image, std::vector<uint8_t>* nv21) {
 
     uint8_t* vu = dst + width * height;
     for (int row = 0; row < height / 2; row++) {
-        const uint8_t* uRow = u + row * uvStride;
-        const uint8_t* vRow = v + row * uvStride;
+        const uint8_t* uRow = u + row * uStride;
+        const uint8_t* vRow = v + row * vStride;
         for (int col = 0; col < width / 2; col++) {
-            *vu++ = vRow[col * uvPixelStride];
-            *vu++ = uRow[col * uvPixelStride];
+            *vu++ = vRow[col * vPixelStride];
+            *vu++ = uRow[col * uPixelStride];
         }
     }
     return true;
