@@ -16,6 +16,7 @@
 #include <util/CancellationSignal.h>
 
 #include <cerrno>
+#include <cstdio>
 #include <random>
 
 namespace aidl::android::hardware::biometrics::face {
@@ -35,7 +36,7 @@ constexpr int kLockoutPermanentFailures = 20;
 constexpr auto kLockoutDuration = 30s;
 
 int64_t randomId() {
-    static std::mt19937_64 rng(std::random_device{}());
+    thread_local std::mt19937_64 rng(std::random_device{}());
     std::uniform_int_distribution<int64_t> dist(1, INT64_MAX);
     return dist(rng);
 }
@@ -94,7 +95,16 @@ bool saveEnrollments(const Enrollments& enrollments) {
                    std::to_string(e.faceId) + " " + std::to_string(e.authenticatorId) + " " +
                    (e.requireAttention ? "1" : "0") + "\n";
     }
-    return ::android::base::WriteStringToFile(content, kEnrollmentsFile);
+    std::string tmpPath = std::string(kEnrollmentsFile) + ".tmp";
+    if (!::android::base::WriteStringToFile(content, tmpPath)) {
+        unlink(tmpPath.c_str());
+        return false;
+    }
+    if (rename(tmpPath.c_str(), kEnrollmentsFile) != 0) {
+        unlink(tmpPath.c_str());
+        return false;
+    }
+    return true;
 }
 
 // vold deletes /data/vendor_de/<user> together with the user, e.g. a deleted private space.
@@ -123,16 +133,22 @@ void pruneRemovedUsers(AuthEngine& auth, Enrollments* enrollments) {
 std::map<int32_t, LockoutTracker> Session::sLockouts;
 
 Session::Session(std::shared_ptr<Hardware> hw, int32_t userId, std::shared_ptr<ISessionCallback> cb)
-    : mHw(std::move(hw)), mUserId(userId), mCb(std::move(cb)), mWorker(16) {}
+    : mHw(std::move(hw)),
+      mUserId(userId),
+      mCb(std::move(cb)),
+      mWorker(std::make_unique<WorkerThread>(16)) {}
 
 std::shared_ptr<common::ICancellationSignal> Session::schedule(
         std::function<void(const std::future<void>&)> op) {
     std::promise<void> promise;
     std::future<void> future = promise.get_future();
-    mWorker.schedule(Callable::from([this, op = std::move(op), future = std::move(future)] {
-        std::lock_guard lock(mHw->lock);
-        op(future);
-    }));
+    std::lock_guard lock(mWorkerMutex);
+    if (!mClosed.load() && mWorker) {
+        mWorker->schedule(Callable::from([this, op = std::move(op), future = std::move(future)] {
+            std::lock_guard hwLock(mHw->lock);
+            op(future);
+        }));
+    }
     return ndk::SharedRefBase::make<CancellationSignal>(std::move(promise));
 }
 
@@ -220,7 +236,7 @@ void Session::doEnroll(const keymaster::HardwareAuthToken& hat, ANativeWindow* p
 
     int32_t enrollmentId = static_cast<int32_t>(randomId() & INT32_MAX);
     auto deadline = std::chrono::steady_clock::now() + kEnrollTimeout;
-    auto cancelled = [&] { return shouldCancel(cancel); };
+    auto cancelled = [&] { return mClosed.load() || shouldCancel(cancel); };
 
     std::vector<uint8_t> nv21;
     std::optional<Error> error;
@@ -337,7 +353,7 @@ void Session::doAuthenticate(const std::future<void>& cancel) {
     }
 
     auto deadline = std::chrono::steady_clock::now() + kAuthTimeout;
-    auto cancelled = [&] { return shouldCancel(cancel); };
+    auto cancelled = [&] { return mClosed.load() || shouldCancel(cancel); };
 
     std::vector<uint8_t> nv21;
     std::optional<Error> error;
@@ -492,6 +508,13 @@ ndk::ScopedAStatus Session::resetLockout(const keymaster::HardwareAuthToken&) {
 }
 
 ndk::ScopedAStatus Session::close() {
+    mClosed = true;
+    std::unique_ptr<WorkerThread> worker;
+    {
+        std::lock_guard lock(mWorkerMutex);
+        worker = std::move(mWorker);
+    }
+    worker.reset();
     mCb->onSessionClosed();
     return ndk::ScopedAStatus::ok();
 }

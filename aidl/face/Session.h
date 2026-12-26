@@ -9,8 +9,10 @@
 #include <aidl/android/hardware/biometrics/face/ISessionCallback.h>
 #include <thread/WorkerThread.h>
 
+#include <atomic>
 #include <future>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 
@@ -92,7 +94,9 @@ class Session : public BnSession {
     std::shared_ptr<Hardware> mHw;
     int32_t mUserId;
     std::shared_ptr<ISessionCallback> mCb;
-    WorkerThread mWorker;
+    std::atomic<bool> mClosed{false};
+    std::mutex mWorkerMutex;
+    std::unique_ptr<WorkerThread> mWorker;
 
     std::mutex mChallengeLock;
     std::set<int64_t> mChallenges;
