@@ -39,6 +39,7 @@ class EsimController private constructor(private val context: Context) {
         }
     }
 
+    private val hookLock = Any()
     private var miRilHookCallbackClass: Class<*>? = null
     private var miRilHookCallbackObj: Any? = null
     private var miRilHookClass: Class<*>? = null
@@ -78,20 +79,26 @@ class EsimController private constructor(private val context: Context) {
 
     fun setEsimEnabled(isEnabled: Boolean) {
         if (DEBUG) Log.d(TAG, "setEsimEnabled, isEnabled = $isEnabled")
-        callMiRilHookMethod("onHookUimPowerReqEx", false, 0, 2, -1)
-        callMiRilHookMethod("onSetEsimStatus", -1, if (isEnabled) 0 else 1, true)
-        callMiRilHookMethod("onHookUimPowerReqEx", false, 1, 2, if (isEnabled) 1 else 0)
+        val powerOffRet = callMiRilHookMethod("onHookUimPowerReqEx", false, 0, 2, -1)
+        val setStatusRet = callMiRilHookMethod("onSetEsimStatus", -1, if (isEnabled) 0 else 1, true)
+        val powerOnRet =
+            callMiRilHookMethod("onHookUimPowerReqEx", false, 1, 2, if (isEnabled) 1 else 0)
+        Log.i(
+            TAG,
+            "setEsimEnabled($isEnabled): powerOff=$powerOffRet, setStatus=$setStatusRet, powerOn=$powerOnRet",
+        )
     }
 
-    private fun setupHook() {
-        if (DEBUG) Log.d(TAG, "setupHook, context = $context")
+    private fun setupHook() =
+        synchronized(hookLock) {
+            if (DEBUG) Log.d(TAG, "setupHook, context = $context")
 
-        if (File(MIRILHOOK_JAR_PATH).exists()) {
-            setupHookPrimary()
-        } else {
-            setupHookFallback()
+            if (File(MIRILHOOK_JAR_PATH).exists()) {
+                setupHookPrimary()
+            } else {
+                setupHookFallback()
+            }
         }
-    }
 
     private fun setupHookPrimary() {
         if (DEBUG) Log.d(TAG, "setupHookPrimary")
@@ -213,7 +220,7 @@ class EsimController private constructor(private val context: Context) {
             qcRilHookCallbackObj
                 ?: runCatching {
                         Proxy.newProxyInstance(
-                            context.classLoader,
+                            qcRilJarLoader,
                             arrayOf(qcRilHookCallbackClass),
                             QcRilHookCbMethodProxy(),
                         )
@@ -246,27 +253,38 @@ class EsimController private constructor(private val context: Context) {
                     }
     }
 
-    private fun callMiRilHookMethod(methodName: String, defObj: Any?, vararg args: Any?): Any? {
-        return try {
-            val parameterTypes =
-                args
-                    .map { it?.javaClass?.kotlin?.javaPrimitiveType ?: it?.javaClass }
-                    .toTypedArray()
-            miRilHookClass?.getMethod(methodName, *parameterTypes)?.invoke(miRilHookObj, *args)
-        } catch (e: Exception) {
-            if (DEBUG) Log.d(TAG, "callMiRilHookMethod failed: $methodName, error: $e")
-            defObj
+    private fun callMiRilHookMethod(methodName: String, defObj: Any?, vararg args: Any?): Any? =
+        synchronized(hookLock) {
+            try {
+                val parameterTypes =
+                    args
+                        .map { it?.javaClass?.kotlin?.javaPrimitiveType ?: it?.javaClass }
+                        .toTypedArray()
+                miRilHookClass?.getMethod(methodName, *parameterTypes)?.invoke(miRilHookObj, *args)
+            } catch (e: Exception) {
+                if (DEBUG) Log.d(TAG, "callMiRilHookMethod failed: $methodName, error: $e")
+                defObj
+            }
         }
-    }
 
-    fun dispose() {
-        if (DEBUG) Log.d(TAG, "dispose")
-        try {
-            miRilHookClass?.getMethod("dispose")?.invoke(miRilHookObj)
-        } catch (e: Exception) {
-            if (DEBUG) Log.d(TAG, "dispose method failed, error: $e")
+    fun dispose() =
+        synchronized(hookLock) {
+            if (DEBUG) Log.d(TAG, "dispose")
+            try {
+                miRilHookClass?.getMethod("dispose")?.invoke(miRilHookObj)
+            } catch (e: Exception) {
+                if (DEBUG) Log.d(TAG, "dispose method failed, error: $e")
+            } finally {
+                miRilHookCallbackClass = null
+                miRilHookCallbackObj = null
+                miRilHookClass = null
+                miRilHookObj = null
+                miRilJarLoader = null
+                qcRilHookCallbackClass = null
+                qcRilHookCallbackObj = null
+                qcRilJarLoader = null
+            }
         }
-    }
 
     inner class QcRilHookCbMethodProxy : InvocationHandler {
         override fun invoke(proxy: Any, method: Method, args: Array<Any?>?): Any? {
