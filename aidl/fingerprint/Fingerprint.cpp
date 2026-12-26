@@ -15,6 +15,7 @@
 #include <android-base/properties.h>
 #include <android-base/strings.h>
 
+#include <mutex>
 #include <vector>
 
 using ::android::base::SetProperty;
@@ -43,10 +44,14 @@ static const fingerprint_hal_t kModules[] = {
 }  // namespace
 
 static const uint16_t kVersion = HARDWARE_MODULE_API_VERSION(2, 1);
-static Fingerprint* sInstance;
+static std::mutex sInstanceMutex;
+static Fingerprint* sInstance = nullptr;
 
 Fingerprint::Fingerprint(std::shared_ptr<FingerprintConfig> config) : mConfig(std::move(config)) {
-    sInstance = this;  // keep track of the most recent instance
+    {
+        std::lock_guard<std::mutex> lock(sInstanceMutex);
+        sInstance = this;  // keep track of the most recent instance
+    }
 
     if (mDevice) {
         ALOGI("fingerprint HAL already opened");
@@ -107,8 +112,10 @@ Fingerprint::Fingerprint(std::shared_ptr<FingerprintConfig> config) : mConfig(st
             mUdfpsHandler = mUdfpsHandlerFactory->create();
             if (!mUdfpsHandler) {
                 ALOGE("Can't create UdfpsHandler");
-            } else {
+            } else if (mDevice) {
                 mUdfpsHandler->init(mDevice);
+            } else {
+                ALOGW("Skipping UdfpsHandler init because no fingerprint device is open");
             }
         }
     } else if (sensorTypeProp == "side") {
@@ -127,8 +134,22 @@ Fingerprint::Fingerprint(std::shared_ptr<FingerprintConfig> config) : mConfig(st
 
 Fingerprint::~Fingerprint() {
     ALOGV("~Fingerprint()");
-    if (mUdfpsHandler) {
+    std::shared_ptr<Session> session;
+    {
+        std::lock_guard<std::mutex> instanceLock(sInstanceMutex);
+        if (sInstance == this) {
+            sInstance = nullptr;
+        }
+        std::lock_guard<std::mutex> sessionLock(mSessionMutex);
+        session = std::move(mSession);
+    }
+    if (session != nullptr && !session->isClosed()) {
+        session->close();
+    }
+    session.reset();
+    if (mUdfpsHandler && mUdfpsHandlerFactory) {
         mUdfpsHandlerFactory->destroy(mUdfpsHandler);
+        mUdfpsHandler = nullptr;
     }
     if (mDevice == nullptr) {
         ALOGE("No valid device");
@@ -170,8 +191,11 @@ fingerprint_device_t* Fingerprint::openFingerprintHal(const char* class_name,
     }
 
     auto fp_device = reinterpret_cast<fingerprint_device_t*>(device);
-    if (fp_device->set_notify(fp_device, Fingerprint::notify) != 0) {
+    if (!fp_device->set_notify || fp_device->set_notify(fp_device, Fingerprint::notify) != 0) {
         ALOGE("Can't register fingerprint module callback");
+        if (device && device->close) {
+            device->close(device);
+        }
         return nullptr;
     }
 
@@ -213,12 +237,22 @@ std::vector<SensorLocation> Fingerprint::getSensorLocations() {
 }
 
 void Fingerprint::notify(const fingerprint_msg_t* msg) {
-    Fingerprint* thisPtr = sInstance;
-    if (thisPtr == nullptr || thisPtr->mSession == nullptr || thisPtr->mSession->isClosed()) {
+    std::shared_ptr<Session> session;
+    {
+        std::lock_guard<std::mutex> instanceLock(sInstanceMutex);
+        Fingerprint* thisPtr = sInstance;
+        if (thisPtr == nullptr) {
+            ALOGE("Receiving callbacks before a Fingerprint instance exists.");
+            return;
+        }
+        std::lock_guard<std::mutex> sessionLock(thisPtr->mSessionMutex);
+        session = thisPtr->mSession;
+    }
+    if (session == nullptr || session->isClosed()) {
         ALOGE("Receiving callbacks before a session is opened.");
         return;
     }
-    thisPtr->mSession->notify(msg);
+    session->notify(msg);
 }
 
 ndk::ScopedAStatus Fingerprint::getSensorProps(std::vector<SensorProps>* out) {
@@ -259,16 +293,33 @@ ndk::ScopedAStatus Fingerprint::getSensorProps(std::vector<SensorProps>* out) {
 ndk::ScopedAStatus Fingerprint::createSession(int32_t /*sensorId*/, int32_t userId,
                                               const std::shared_ptr<ISessionCallback>& cb,
                                               std::shared_ptr<ISession>* out) {
-    CHECK(mSession == nullptr || mSession->isClosed()) << "Open session already exists!";
-
     if (!mDevice) {
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
     }
+    if (!cb) {
+        return ndk::ScopedAStatus::fromExceptionCode(EX_NULL_POINTER);
+    }
 
-    mSession = SharedRefBase::make<Session>(mDevice, mUdfpsHandler, userId, cb, mLockoutTracker);
-    *out = mSession;
+    std::shared_ptr<Session> oldSession;
+    {
+        std::lock_guard<std::mutex> lock(mSessionMutex);
+        if (mSession != nullptr && !mSession->isClosed()) {
+            ALOGW("Open session already exists, closing stale session");
+            oldSession = std::move(mSession);
+        }
+    }
+    if (oldSession != nullptr) {
+        oldSession->close();
+    }
 
-    mSession->linkToDeath(cb->asBinder().get());
+    auto session = SharedRefBase::make<Session>(mDevice, mUdfpsHandler, userId, cb, mLockoutTracker);
+    {
+        std::lock_guard<std::mutex> lock(mSessionMutex);
+        mSession = session;
+    }
+    *out = session;
+
+    session->linkToDeath(cb->asBinder().get());
 
     return ndk::ScopedAStatus::ok();
 }
