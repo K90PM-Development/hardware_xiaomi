@@ -10,8 +10,14 @@
 #include <aidl/android/hardware/biometrics/fingerprint/BnSession.h>
 #include <aidl/android/hardware/biometrics/fingerprint/ISessionCallback.h>
 #include <android/log.h>
+#include <atomic>
+#include <condition_variable>
 #include <hardware/hardware.h>
 #include <log/log.h>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
 #ifndef IMPL_V2
 #include "fingerprint.h"
 #else
@@ -33,7 +39,8 @@ void onClientDeath(void* cookie);
 class Session : public BnSession {
   public:
     Session(fingerprint_device_t* device, UdfpsHandler* udfpsHandler, int userId,
-            std::shared_ptr<ISessionCallback> cb, LockoutTracker lockoutTracker);
+            std::shared_ptr<ISessionCallback> cb, LockoutTracker& lockoutTracker);
+    ~Session() override;
     ndk::ScopedAStatus generateChallenge() override;
     ndk::ScopedAStatus revokeChallenge(int64_t challenge) override;
     ndk::ScopedAStatus enroll(const HardwareAuthToken& hat,
@@ -67,12 +74,17 @@ class Session : public BnSession {
     ndk::ScopedAStatus cancel();
     binder_status_t linkToDeath(AIBinder* binder);
     bool isClosed();
+    void closeFromDeathCallback();
     void notify(const fingerprint_msg_t* msg);
 
   private:
     fingerprint_device_t* mDevice;
-    LockoutTracker mLockoutTracker;
+    LockoutTracker& mLockoutTracker;
+    std::mutex mStateMutex;
     bool mClosed = false;
+    std::atomic<bool> mHasActiveOperation{false};
+
+    ndk::ScopedAStatus closeInternal(bool fromDeathCallback);
 
     // static ndk::ScopedAStatus ErrorFilter(int32_t error);
     static Error VendorErrorFilter(int32_t error, int32_t* vendorCode);
@@ -81,11 +93,19 @@ class Session : public BnSession {
     bool checkSensorLockout();
     void clearLockout(bool clearAttemptCounter);
     void startLockoutTimer(int64_t timeout);
-    void lockoutTimerExpired();
+    void stopLockoutTimer();
 
     // lockout timer
+    std::mutex mLockoutMutex;
+    std::condition_variable mLockoutCv;
+    std::thread mLockoutTimerThread;
     bool mIsLockoutTimerStarted = false;
     bool mIsLockoutTimerAborted = false;
+
+#ifndef IMPL_V2
+    std::mutex mEnumeratedMutex;
+    std::vector<int32_t> mEnumeratedEnrollments;
+#endif
 
     // The user ID for which this session was created.
     int32_t mUserId;
@@ -96,7 +116,9 @@ class Session : public BnSession {
     std::shared_ptr<ISessionCallback> mCb;
 
     // Binder death handler.
-    AIBinder_DeathRecipient* mDeathRecipient;
+    AIBinder_DeathRecipient* mDeathRecipient = nullptr;
+    ndk::SpAIBinder mLinkedBinder;
+    void* mDeathCookie = nullptr;
 
     UdfpsHandler* mUdfpsHandler;
 };
