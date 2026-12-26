@@ -38,6 +38,7 @@ class KeyHandler(private val context: Context) : DeviceKeyHandler {
     @Volatile private var imeVisible = false
 
     // Xiaomi Pad Keyboard state
+    private val keyboardStateLock = Any()
     private var isXiaomiPadKeyboardConnected: Boolean? = null
     private var overriddenEscapeKey: ResolvedKey? = null
     private val repeatLock = Any()
@@ -188,31 +189,31 @@ class KeyHandler(private val context: Context) : DeviceKeyHandler {
     private fun onInputDevicesUpdated() {
         var shouldUpdateImeWatcherServiceState = false
 
-        var isXiaomiPadKeyboardConnected = false
+        var connected = false
 
         for (deviceId in inputManager.inputDeviceIds) {
             val inputDevice = inputManager.getInputDevice(deviceId) ?: continue
 
             when {
                 inputDevice.matchesId(xiaomiPadKeyboardDeviceIds) -> {
-                    isXiaomiPadKeyboardConnected = true
+                    connected = true
                 }
             }
         }
 
-        if (isXiaomiPadKeyboardConnected != this.isXiaomiPadKeyboardConnected) {
-            this.isXiaomiPadKeyboardConnected = isXiaomiPadKeyboardConnected
-            shouldUpdateImeWatcherServiceState = true
+        synchronized(keyboardStateLock) {
+            if (connected != this.isXiaomiPadKeyboardConnected) {
+                this.isXiaomiPadKeyboardConnected = connected
+                shouldUpdateImeWatcherServiceState = true
+            }
         }
 
         if (shouldUpdateImeWatcherServiceState) {
-            updateImeWatcherServiceState()
+            updateImeWatcherServiceState(connected)
         }
     }
 
-    private fun updateImeWatcherServiceState() {
-        val enabled = isXiaomiPadKeyboardConnected == true
-
+    private fun updateImeWatcherServiceState(enabled: Boolean) {
         ImeWatcherService.toggleService(context, enabled)
 
         if (!enabled) {
@@ -235,12 +236,16 @@ class KeyHandler(private val context: Context) : DeviceKeyHandler {
         device
             ?.keyCharacterMap
             ?.get(locationKeyCode, metaState)
-            ?.takeIf { it != 0 && (it and KeyCharacterMap.COMBINING_ACCENT) == 0 }
+            ?.takeIf {
+                it != 0 &&
+                    (it and KeyCharacterMap.COMBINING_ACCENT) == 0 &&
+                    Character.isValidCodePoint(it)
+            }
             ?.let { character ->
                 val virtualKcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
 
                 virtualKcm
-                    .getEvents(charArrayOf(character.toChar()))
+                    .getEvents(Character.toChars(character))
                     ?.firstOrNull {
                         it.action == KeyEvent.ACTION_DOWN && !KeyEvent.isModifierKey(it.keyCode)
                     }

@@ -68,6 +68,7 @@ class ImeWatcherService : AccessibilityService() {
         private const val MAX_INSTALL_CHECK_ATTEMPTS = 40 // 2 seconds max
 
         private val mainHandler = Handler(Looper.getMainLooper())
+        private val pendingLock = Any()
         private var pendingEnableRunnable: Runnable? = null
 
         fun toggleService(context: Context, enabled: Boolean) {
@@ -79,9 +80,11 @@ class ImeWatcherService : AccessibilityService() {
                 ComponentName(R::class.java.packageName, ImeWatcherService::class.java.name)
 
             // Cancel any in-flight enable from a rapid connect/disconnect
-            pendingEnableRunnable?.let {
-                mainHandler.removeCallbacks(it)
-                pendingEnableRunnable = null
+            synchronized(pendingLock) {
+                pendingEnableRunnable?.let {
+                    mainHandler.removeCallbacks(it)
+                    pendingEnableRunnable = null
+                }
             }
 
             if (enabled) {
@@ -95,18 +98,31 @@ class ImeWatcherService : AccessibilityService() {
                 val checkInstalled =
                     object : Runnable {
                         override fun run() {
+                            synchronized(pendingLock) {
+                                if (pendingEnableRunnable !== this) return
+                            }
                             if (accessibilityManager.isServiceInstalled(component)) {
-                                pendingEnableRunnable = null
+                                synchronized(pendingLock) {
+                                    if (pendingEnableRunnable !== this) return
+                                    pendingEnableRunnable = null
+                                }
                                 setServiceEnabledInSettings(appContext, component, true)
                             } else if (++attempts < MAX_INSTALL_CHECK_ATTEMPTS) {
-                                mainHandler.postDelayed(this, INSTALL_CHECK_INTERVAL_MS)
+                                synchronized(pendingLock) {
+                                    if (pendingEnableRunnable !== this) return
+                                    mainHandler.postDelayed(this, INSTALL_CHECK_INTERVAL_MS)
+                                }
                             } else {
-                                pendingEnableRunnable = null
+                                synchronized(pendingLock) {
+                                    if (pendingEnableRunnable === this) {
+                                        pendingEnableRunnable = null
+                                    }
+                                }
                             }
                         }
                     }
 
-                pendingEnableRunnable = checkInstalled
+                synchronized(pendingLock) { pendingEnableRunnable = checkInstalled }
                 checkInstalled.run()
             } else {
                 setServiceEnabledInSettings(appContext, component, false)
