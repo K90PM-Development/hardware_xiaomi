@@ -16,6 +16,9 @@
 
 #pragma once
 
+#include <log/log.h>
+
+#include <mutex>
 #include <vector>
 
 #include "Sensor.h"
@@ -74,12 +77,17 @@ class SensorsSubHal : public ISensorsSubHal, public ISensorsEventCallback {
     void AddSensor() {
         std::shared_ptr<SensorType> sensor =
                 std::make_shared<SensorType>(mNextHandle++ /* sensorHandle */, this /* callback */);
+        if (!sensor->isValid()) {
+            ALOGE("Skipping invalid sensor %s", sensor->getSensorInfo().name.c_str());
+            return;
+        }
         mSensors[sensor->getSensorInfo().sensorHandle] = sensor;
         sensor->start();
     }
 
     std::map<int32_t, std::shared_ptr<Sensor>> mSensors;
 
+    std::mutex mCallbackMutex;
     sp<IHalProxyCallback> mCallback;
 
   private:

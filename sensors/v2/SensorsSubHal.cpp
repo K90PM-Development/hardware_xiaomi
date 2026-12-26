@@ -55,7 +55,7 @@ Return<void> SensorsSubHal::getSensorsList_2_1(ISensors::getSensorsList_2_1_cb _
 }
 
 Return<Result> SensorsSubHal::setOperationMode(OperationMode mode) {
-    for (auto sensor : mSensors) {
+    for (const auto& sensor : mSensors) {
         sensor.second->setOperationMode(mode);
     }
     mCurrentOperationMode = mode;
@@ -64,7 +64,7 @@ Return<Result> SensorsSubHal::setOperationMode(OperationMode mode) {
 
 Return<Result> SensorsSubHal::activate(int32_t sensorHandle, bool enabled) {
     auto sensor = mSensors.find(sensorHandle);
-    if (sensor != mSensors.end()) {
+    if (sensor != mSensors.end() && sensor->second->isValid()) {
         sensor->second->activate(enabled);
         return Result::OK;
     }
@@ -121,7 +121,17 @@ Return<void> SensorsSubHal::debug(const hidl_handle& fd, const hidl_vec<hidl_str
         return Void();
     }
 
-    FILE* out = fdopen(dup(fd->data[0]), "w");
+    int dupFd = dup(fd->data[0]);
+    if (dupFd < 0) {
+        ALOGE("%s: failed to dup fd: %d", __FUNCTION__, dupFd);
+        return Void();
+    }
+    FILE* out = fdopen(dupFd, "w");
+    if (out == nullptr) {
+        ALOGE("%s: failed to fdopen dup fd", __FUNCTION__);
+        close(dupFd);
+        return Void();
+    }
 
     if (args.size() != 0) {
         fprintf(out,
@@ -132,7 +142,7 @@ Return<void> SensorsSubHal::debug(const hidl_handle& fd, const hidl_vec<hidl_str
 
     std::ostringstream stream;
     stream << "Available sensors:" << std::endl;
-    for (auto sensor : mSensors) {
+    for (const auto& sensor : mSensors) {
         SensorInfo info = sensor.second->getSensorInfo();
         stream << "Name: " << info.name << std::endl;
         stream << "Min delay: " << info.minDelay << std::endl;
@@ -147,14 +157,25 @@ Return<void> SensorsSubHal::debug(const hidl_handle& fd, const hidl_vec<hidl_str
 }
 
 Return<Result> SensorsSubHal::initialize(const sp<IHalProxyCallback>& halProxyCallback) {
-    mCallback = halProxyCallback;
+    {
+        std::lock_guard<std::mutex> lock(mCallbackMutex);
+        mCallback = halProxyCallback;
+    }
     setOperationMode(OperationMode::NORMAL);
     return Result::OK;
 }
 
 void SensorsSubHal::postEvents(const std::vector<Event>& events, bool wakeup) {
-    ScopedWakelock wakelock = mCallback->createScopedWakelock(wakeup);
-    mCallback->postEvents(events, std::move(wakelock));
+    sp<IHalProxyCallback> callback;
+    {
+        std::lock_guard<std::mutex> lock(mCallbackMutex);
+        callback = mCallback;
+    }
+    if (callback == nullptr) {
+        return;
+    }
+    ScopedWakelock wakelock = callback->createScopedWakelock(wakeup);
+    callback->postEvents(events, std::move(wakelock));
 }
 
 }  // namespace implementation
