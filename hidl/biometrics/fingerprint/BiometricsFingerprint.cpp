@@ -52,6 +52,7 @@ BiometricsFingerprint* BiometricsFingerprint::sInstance = nullptr;
 BiometricsFingerprint::BiometricsFingerprint()
     : mClientCallback(nullptr),
       mDevice(nullptr),
+      mIsUdfps(false),
       mUdfpsHandlerFactory(nullptr),
       mUdfpsHandler(nullptr) {
     sInstance = this;  // keep track of the most recent instance
@@ -82,7 +83,7 @@ BiometricsFingerprint::BiometricsFingerprint()
             mUdfpsHandler = mUdfpsHandlerFactory->create();
             if (!mUdfpsHandler) {
                 ALOGE("Can't create UdfpsHandler");
-            } else {
+            } else if (mDevice) {
                 mUdfpsHandler->init(mDevice);
             }
         }
@@ -91,8 +92,9 @@ BiometricsFingerprint::BiometricsFingerprint()
 
 BiometricsFingerprint::~BiometricsFingerprint() {
     ALOGV("~BiometricsFingerprint()");
-    if (mUdfpsHandler) {
+    if (mUdfpsHandler && mUdfpsHandlerFactory) {
         mUdfpsHandlerFactory->destroy(mUdfpsHandler);
+        mUdfpsHandler = nullptr;
     }
     if (mDevice == nullptr) {
         ALOGE("No valid device");
@@ -186,6 +188,8 @@ FingerprintAcquiredInfo BiometricsFingerprint::VendorAcquiredFilter(int32_t info
             return FingerprintAcquiredInfo::ACQUIRED_TOO_SLOW;
         case FINGERPRINT_ACQUIRED_TOO_FAST:
             return FingerprintAcquiredInfo::ACQUIRED_TOO_FAST;
+        case FINGERPRINT_ACQUIRED_DETECTED:
+            return FingerprintAcquiredInfo::ACQUIRED_GOOD;
         default:
             if (info >= FINGERPRINT_ACQUIRED_VENDOR_BASE) {
                 // vendor specific code.
@@ -209,20 +213,24 @@ Return<uint64_t> BiometricsFingerprint::setNotify(
 }
 
 Return<uint64_t> BiometricsFingerprint::preEnroll() {
+    if (!mDevice || !mDevice->pre_enroll) return 0;
     return mDevice->pre_enroll(mDevice);
 }
 
 Return<RequestStatus> BiometricsFingerprint::enroll(const hidl_array<uint8_t, 69>& hat,
                                                     uint32_t gid, uint32_t timeoutSec) {
+    if (!mDevice || !mDevice->enroll) return RequestStatus::SYS_UNKNOWN;
     const hw_auth_token_t* authToken = reinterpret_cast<const hw_auth_token_t*>(hat.data());
     return ErrorFilter(mDevice->enroll(mDevice, authToken, gid, timeoutSec));
 }
 
 Return<RequestStatus> BiometricsFingerprint::postEnroll() {
+    if (!mDevice || !mDevice->post_enroll) return RequestStatus::SYS_UNKNOWN;
     return ErrorFilter(mDevice->post_enroll(mDevice));
 }
 
 Return<uint64_t> BiometricsFingerprint::getAuthenticatorId() {
+    if (!mDevice || !mDevice->get_authenticator_id) return 0;
     return mDevice->get_authenticator_id(mDevice);
 }
 
@@ -230,19 +238,23 @@ Return<RequestStatus> BiometricsFingerprint::cancel() {
     if (mUdfpsHandler) {
         mUdfpsHandler->cancel();
     }
+    if (!mDevice || !mDevice->cancel) return RequestStatus::SYS_UNKNOWN;
     return ErrorFilter(mDevice->cancel(mDevice));
 }
 
 Return<RequestStatus> BiometricsFingerprint::enumerate() {
+    if (!mDevice || !mDevice->enumerate) return RequestStatus::SYS_UNKNOWN;
     return ErrorFilter(mDevice->enumerate(mDevice));
 }
 
 Return<RequestStatus> BiometricsFingerprint::remove(uint32_t gid, uint32_t fid) {
+    if (!mDevice || !mDevice->remove) return RequestStatus::SYS_UNKNOWN;
     return ErrorFilter(mDevice->remove(mDevice, gid, fid));
 }
 
 Return<RequestStatus> BiometricsFingerprint::setActiveGroup(uint32_t gid,
                                                             const hidl_string& storePath) {
+    if (!mDevice || !mDevice->set_active_group) return RequestStatus::SYS_UNKNOWN;
     if (storePath.size() >= PATH_MAX || storePath.size() <= 0) {
         ALOGE("Bad path length: %zd", storePath.size());
         return RequestStatus::SYS_EINVAL;
@@ -261,6 +273,7 @@ Return<RequestStatus> BiometricsFingerprint::setActiveGroup(uint32_t gid,
 }
 
 Return<RequestStatus> BiometricsFingerprint::authenticate(uint64_t operationId, uint32_t gid) {
+    if (!mDevice || !mDevice->authenticate) return RequestStatus::SYS_UNKNOWN;
     return ErrorFilter(mDevice->authenticate(mDevice, operationId, gid));
 }
 
@@ -321,13 +334,20 @@ fingerprint_device_t* BiometricsFingerprint::openHal(const char* class_name) {
     if (kVersion != device->version) {
         // enforce version on new devices because of HIDL@2.1 translation layer
         ALOGE("Wrong fp version. Expected %d, got %d", kVersion, device->version);
+        if (device->close) {
+            device->close(device);
+        }
         return nullptr;
     }
 
     fingerprint_device_t* fp_device = reinterpret_cast<fingerprint_device_t*>(device);
 
-    if (0 != (err = fp_device->set_notify(fp_device, BiometricsFingerprint::notify))) {
+    if (!fp_device->set_notify ||
+        0 != (err = fp_device->set_notify(fp_device, BiometricsFingerprint::notify))) {
         ALOGE("Can't register fingerprint module callback, error: %d", err);
+        if (device->close) {
+            device->close(device);
+        }
         return nullptr;
     }
 
@@ -337,8 +357,16 @@ fingerprint_device_t* BiometricsFingerprint::openHal(const char* class_name) {
 void BiometricsFingerprint::notify(const fingerprint_msg_t* msg) {
     BiometricsFingerprint* thisPtr =
             static_cast<BiometricsFingerprint*>(BiometricsFingerprint::getInstance());
-    std::lock_guard<std::mutex> lock(thisPtr->mClientCallbackMutex);
-    if (thisPtr == nullptr || thisPtr->mClientCallback == nullptr) {
+    if (thisPtr == nullptr || msg == nullptr) {
+        ALOGE("Receiving callbacks without a valid instance or message.");
+        return;
+    }
+    sp<IBiometricsFingerprintClientCallback> clientCallback;
+    {
+        std::lock_guard<std::mutex> lock(thisPtr->mClientCallbackMutex);
+        clientCallback = thisPtr->mClientCallback;
+    }
+    if (clientCallback == nullptr) {
         ALOGE("Receiving callbacks before the client callback is registered.");
         return;
     }
@@ -348,7 +376,7 @@ void BiometricsFingerprint::notify(const fingerprint_msg_t* msg) {
             int32_t vendorCode = 0;
             FingerprintError result = VendorErrorFilter(msg->data.error, &vendorCode);
             ALOGD("onError(%d)", result);
-            if (!thisPtr->mClientCallback->onError(devId, result, vendorCode).isOk()) {
+            if (!clientCallback->onError(devId, result, vendorCode).isOk()) {
                 ALOGE("failed to invoke fingerprint onError callback");
             }
         } break;
@@ -364,7 +392,7 @@ void BiometricsFingerprint::notify(const fingerprint_msg_t* msg) {
             // udfps display mode on vendor acquired messages but our sensors send a
             // vendor message during processing...
             if (result != FingerprintAcquiredInfo::ACQUIRED_VENDOR) {
-                if (!thisPtr->mClientCallback->onAcquired(devId, result, vendorCode).isOk()) {
+                if (!clientCallback->onAcquired(devId, result, vendorCode).isOk()) {
                     ALOGE("failed to invoke fingerprint onAcquired callback");
                 }
             }
@@ -372,7 +400,7 @@ void BiometricsFingerprint::notify(const fingerprint_msg_t* msg) {
         case FINGERPRINT_TEMPLATE_ENROLLING:
             ALOGD("onEnrollResult(fid=%d, gid=%d, rem=%d)", msg->data.enroll.finger.fid,
                   msg->data.enroll.finger.gid, msg->data.enroll.samples_remaining);
-            if (!thisPtr->mClientCallback
+            if (!clientCallback
                          ->onEnrollResult(devId, msg->data.enroll.finger.fid,
                                           msg->data.enroll.finger.gid,
                                           msg->data.enroll.samples_remaining)
@@ -383,7 +411,7 @@ void BiometricsFingerprint::notify(const fingerprint_msg_t* msg) {
         case FINGERPRINT_TEMPLATE_REMOVED:
             ALOGD("onRemove(fid=%d, gid=%d, rem=%d)", msg->data.removed.finger.fid,
                   msg->data.removed.finger.gid, msg->data.removed.remaining_templates);
-            if (!thisPtr->mClientCallback
+            if (!clientCallback
                          ->onRemoved(devId, msg->data.removed.finger.fid,
                                      msg->data.removed.finger.gid,
                                      msg->data.removed.remaining_templates)
@@ -395,10 +423,13 @@ void BiometricsFingerprint::notify(const fingerprint_msg_t* msg) {
             if (msg->data.authenticated.finger.fid != 0) {
                 ALOGD("onAuthenticated(fid=%d, gid=%d)", msg->data.authenticated.finger.fid,
                       msg->data.authenticated.finger.gid);
+                if (thisPtr->mUdfpsHandler) {
+                    thisPtr->mUdfpsHandler->onAuthenticationSucceeded();
+                }
                 const uint8_t* hat = reinterpret_cast<const uint8_t*>(&msg->data.authenticated.hat);
                 const hidl_vec<uint8_t> token(
                         std::vector<uint8_t>(hat, hat + sizeof(msg->data.authenticated.hat)));
-                if (!thisPtr->mClientCallback
+                if (!clientCallback
                              ->onAuthenticated(devId, msg->data.authenticated.finger.fid,
                                                msg->data.authenticated.finger.gid, token)
                              .isOk()) {
@@ -406,7 +437,10 @@ void BiometricsFingerprint::notify(const fingerprint_msg_t* msg) {
                 }
             } else {
                 // Not a recognized fingerprint
-                if (!thisPtr->mClientCallback
+                if (thisPtr->mUdfpsHandler) {
+                    thisPtr->mUdfpsHandler->onAuthenticationFailed();
+                }
+                if (!clientCallback
                              ->onAuthenticated(devId, msg->data.authenticated.finger.fid,
                                                msg->data.authenticated.finger.gid,
                                                hidl_vec<uint8_t>())
@@ -418,7 +452,7 @@ void BiometricsFingerprint::notify(const fingerprint_msg_t* msg) {
         case FINGERPRINT_TEMPLATE_ENUMERATING:
             ALOGD("onEnumerate(fid=%d, gid=%d, rem=%d)", msg->data.enumerated.finger.fid,
                   msg->data.enumerated.finger.gid, msg->data.enumerated.remaining_templates);
-            if (!thisPtr->mClientCallback
+            if (!clientCallback
                          ->onEnumerate(devId, msg->data.enumerated.finger.fid,
                                        msg->data.enumerated.finger.gid,
                                        msg->data.enumerated.remaining_templates)
