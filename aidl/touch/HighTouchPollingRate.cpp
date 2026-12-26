@@ -22,7 +22,7 @@ namespace touch {
 
 ndk::ScopedAStatus HighTouchPollingRate::getEnabled(bool* _aidl_return) {
     std::string buf;
-    if (!ReadFileToString(HTPR_CONTROL_PATH, &buf)) {
+    if (!ReadFileToString(HTPR_CONTROL_PATH, &buf, true /* follow_symlinks */)) {
         LOG(ERROR) << "Failed to read current HighTouchPollingRate state";
         return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
     }
@@ -32,7 +32,7 @@ ndk::ScopedAStatus HighTouchPollingRate::getEnabled(bool* _aidl_return) {
 }
 
 ndk::ScopedAStatus HighTouchPollingRate::setEnabled(bool enabled) {
-    if (!WriteStringToFile(enabled ? "1" : "0", HTPR_CONTROL_PATH)) {
+    if (!WriteStringToFile(enabled ? "1" : "0", HTPR_CONTROL_PATH, true /* follow_symlinks */)) {
         LOG(ERROR) << "Failed to write HighTouchPollingRate state";
         return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
     }
