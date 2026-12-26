@@ -40,6 +40,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -53,6 +55,7 @@ namespace {
 const uint32_t kDefaultPlayRateHz = 24000;
 const uint16_t kPrimitiveMask = (1 << 15);
 
+std::mutex sEffectMutex;
 std::unordered_map<uint32_t, effect_stream> sEffectStreams;
 std::unordered_map<uint32_t, std::vector<int8_t>> sEffectFifoData;
 
@@ -90,10 +93,21 @@ std::unique_ptr<effect_stream> readEffectStreamFromFile(uint32_t uniqueEffectId)
         return nullptr;
     }
 
-    std::uint32_t fileSize = std::filesystem::file_size(filePath);
+    std::error_code ec;
+    const auto rawFileSize = std::filesystem::file_size(filePath, ec);
+    if (ec || rawFileSize == 0 || rawFileSize > std::numeric_limits<uint32_t>::max()) {
+        LOG(ERROR) << "Invalid file size for " << filePath << " (error: " << ec.message()
+                   << ", size: " << rawFileSize << ")";
+        return nullptr;
+    }
+    const std::uint32_t fileSize = static_cast<std::uint32_t>(rawFileSize);
 
     std::vector<int8_t> fifoData(fileSize);
     data.read(reinterpret_cast<char*>(fifoData.data()), fileSize);
+    if (!data || static_cast<std::size_t>(data.gcount()) != fileSize) {
+        LOG(ERROR) << "Failed to read fifo data from " << filePath;
+        return nullptr;
+    }
 
     auto result = sEffectFifoData.emplace(uniqueEffectId, std::move(fifoData));
 
@@ -103,6 +117,10 @@ std::unique_ptr<effect_stream> readEffectStreamFromFile(uint32_t uniqueEffectId)
 
 std::unique_ptr<effect_stream> duplicateEffect(const effect_stream* effectStream,
                                                uint32_t newEffectId) {
+    if (!effectStream || !effectStream->data || effectStream->length == 0 ||
+        effectStream->length > std::numeric_limits<uint32_t>::max() / 4) {
+        return nullptr;
+    }
     const std::uint32_t newEffectLength = effectStream->length * 4;
     std::vector<int8_t> fifoData(newEffectLength);
 
@@ -116,41 +134,48 @@ std::unique_ptr<effect_stream> duplicateEffect(const effect_stream* effectStream
                                            result.first->second.data());
 }
 
-}  // namespace
-
-const struct effect_stream* get_effect_stream(uint32_t effectId) {
+const struct effect_stream* getEffectStreamLocked(uint32_t effectId) {
     auto it = sEffectStreams.find(effectId);
-    if (it == sEffectStreams.end()) {
-        std::unique_ptr<effect_stream> newEffectStream = readEffectStreamFromFile(effectId);
+    if (it != sEffectStreams.end()) {
+        return &it->second;
+    }
 
-        if (newEffectStream) {
-            auto result = sEffectStreams.emplace(effectId, *newEffectStream);
-            return &result.first->second;
-        } else if (effectId == (uint32_t)Effect::DOUBLE_CLICK) {
-            LOG(VERBOSE) << "Could not get double click effect, duplicating click effect";
-            newEffectStream = duplicateEffect(get_effect_stream((uint32_t)Effect::CLICK),
-                                              (uint32_t)Effect::DOUBLE_CLICK);
+    std::unique_ptr<effect_stream> newEffectStream = readEffectStreamFromFile(effectId);
+
+    if (newEffectStream) {
+        auto result = sEffectStreams.emplace(effectId, *newEffectStream);
+        return &result.first->second;
+    } else if (effectId == (uint32_t)Effect::DOUBLE_CLICK) {
+        LOG(VERBOSE) << "Could not get double click effect, duplicating click effect";
+        const effect_stream* clickStream = getEffectStreamLocked((uint32_t)Effect::CLICK);
+        if (clickStream) {
+            newEffectStream = duplicateEffect(clickStream, (uint32_t)Effect::DOUBLE_CLICK);
             if (newEffectStream) {
                 auto result = sEffectStreams.emplace(effectId, *newEffectStream);
                 return &result.first->second;
             }
-        } else if ((effectId & kPrimitiveMask) != 0) {
-            auto primitive = static_cast<CompositePrimitive>(effectId & ~kPrimitiveMask);
-            const effect_stream* stream =
-                    primitive == CompositePrimitive::NOOP
-                            ? &kNoopStream
-                            : get_effect_stream((uint32_t)primitiveToEffect(primitive));
-            if (stream) {
-                auto result = sEffectStreams.emplace(effectId, *stream);
-                return &result.first->second;
-            }
-        } else if (effectId != (uint32_t)Effect::CLICK) {
-            LOG(VERBOSE) << "Could not get effect " << effectId << ", falling back to click effect";
-            return get_effect_stream((uint32_t)Effect::CLICK);
         }
-    } else {
-        return &it->second;
+    } else if ((effectId & kPrimitiveMask) != 0) {
+        auto primitive = static_cast<CompositePrimitive>(effectId & ~kPrimitiveMask);
+        const effect_stream* stream =
+                primitive == CompositePrimitive::NOOP
+                        ? &kNoopStream
+                        : getEffectStreamLocked((uint32_t)primitiveToEffect(primitive));
+        if (stream) {
+            auto result = sEffectStreams.emplace(effectId, *stream);
+            return &result.first->second;
+        }
+    } else if (effectId != (uint32_t)Effect::CLICK) {
+        LOG(VERBOSE) << "Could not get effect " << effectId << ", falling back to click effect";
+        return getEffectStreamLocked((uint32_t)Effect::CLICK);
     }
 
     return nullptr;
+}
+
+}  // namespace
+
+const struct effect_stream* get_effect_stream(uint32_t effectId) {
+    std::lock_guard<std::mutex> lock(sEffectMutex);
+    return getEffectStreamLocked(effectId);
 }
