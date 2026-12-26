@@ -16,12 +16,13 @@ import org.json.JSONObject
 import vendor.xiaomi.hardware.mlipay.V1_1.IMlipayService
 
 class IfaaService : Service() {
-    private var _mlipayService: IMlipayService? = null
+    private val serviceLock = Any()
+    @Volatile private var _mlipayService: IMlipayService? = null
 
     private val mlipayServiceDeathRecipient =
         IHwBinder.DeathRecipient {
             Log.i(LOG_TAG, "mlipay service died")
-            _mlipayService = null
+            synchronized(serviceLock) { _mlipayService = null }
         }
 
     private val mBinder =
@@ -120,14 +121,19 @@ class IfaaService : Service() {
 
     override fun onBind(intent: Intent) = mBinder
 
-    private fun getMlipayService() =
+    private fun getMlipayService(): IMlipayService? =
         _mlipayService
-            ?: runCatching { IMlipayService.getService(true) }
-                .onSuccess {
-                    _mlipayService = it
-                    it.linkToDeath(mlipayServiceDeathRecipient, 0)
-                }
-                .getOrNull()
+            ?: synchronized(serviceLock) {
+                _mlipayService
+                    ?: runCatching {
+                            IMlipayService.getService(true)?.also {
+                                it.linkToDeath(mlipayServiceDeathRecipient, 0)
+                            }
+                        }
+                        .onFailure { Log.e(LOG_TAG, "Failed to get or link mlipay service", it) }
+                        .getOrNull()
+                        ?.also { _mlipayService = it }
+            }
 
     private fun initExtString(): String {
         val obj = JSONObject()
