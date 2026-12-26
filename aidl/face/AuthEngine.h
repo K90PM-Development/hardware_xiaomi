@@ -63,6 +63,7 @@ class AuthEngine {
     static size_t sCmdlineSize;
 
     bool mInitialized = false;
+    bool mAuthInitialized = false;
     void* mLib = nullptr;
     int mConfig = 0;
     int mAccepted = 0;

@@ -59,15 +59,19 @@ std::optional<std::string> findLicense(const std::string& dex) {
 
     auto count = u32(0x38), table = u32(0x3c);
     if (dex.compare(0, 4, "dex\n") != 0 || !count || !table) return std::nullopt;
+    if (*table > dex.size() || *count > (dex.size() - *table) / sizeof(uint32_t)) {
+        return std::nullopt;
+    }
 
     for (uint32_t i = 0; i < *count; i++) {
-        auto offset = u32(*table + static_cast<size_t>(i) * sizeof(uint32_t));
-        if (!offset) return std::nullopt;
+        auto offset = u32(static_cast<size_t>(*table) + static_cast<size_t>(i) * sizeof(uint32_t));
+        if (!offset || *offset >= dex.size()) return std::nullopt;
 
         // string_data_item: uleb128 UTF-16 length, then NUL terminated MUTF-8.
         size_t start = *offset;
         while (start < dex.size() && (dex[start] & 0x80)) start++;
-        size_t end = dex.find('\0', ++start);
+        if (start >= dex.size() || ++start >= dex.size()) return std::nullopt;
+        size_t end = dex.find('\0', start);
         if (end == std::string::npos) return std::nullopt;
 
         std::string_view string(dex.data() + start, end - start);
@@ -191,7 +195,11 @@ bool AuthEngine::loadSymbols() {
     load(authEnroll, "st_auth_enroll");
     load(authUnlock, "st_auth_unlock");
     load(deleteFace, "st_auth_delete_face");
-    if (ok) mLib = lib;
+    if (ok) {
+        mLib = lib;
+    } else {
+        dlclose(lib);
+    }
     return ok;
 }
 
@@ -227,11 +235,15 @@ bool AuthEngine::initLocked() {
         LOG(ERROR) << "Failed to initialize st_auth: " << ret;
         return false;
     }
+    mAuthInitialized = true;
     return true;
 }
 
 void AuthEngine::deinit() {
-    if (mLib) authDeinit();
+    if (mAuthInitialized && authDeinit) {
+        authDeinit();
+        mAuthInitialized = false;
+    }
     mInitialized = false;
 }
 
