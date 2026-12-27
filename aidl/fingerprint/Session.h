@@ -16,6 +16,7 @@
 #include <log/log.h>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 #ifndef IMPL_V2
@@ -91,7 +92,7 @@ class Session : public BnSession {
     static AcquiredInfo VendorAcquiredFilter(int32_t info, int32_t* vendorCode);
 
     bool checkSensorLockout();
-    void clearLockout(bool clearAttemptCounter);
+    void clearLockout(bool clearAttemptCounter, std::optional<uint64_t> timerGen = std::nullopt);
     void startLockoutTimer(int64_t timeout);
     void stopLockoutTimer();
 
@@ -99,6 +100,7 @@ class Session : public BnSession {
     std::mutex mLockoutMutex;
     std::condition_variable mLockoutCv;
     std::thread mLockoutTimerThread;
+    uint64_t mLockoutTimerGeneration = 0;
     bool mIsLockoutTimerStarted = false;
     bool mIsLockoutTimerAborted = false;
 

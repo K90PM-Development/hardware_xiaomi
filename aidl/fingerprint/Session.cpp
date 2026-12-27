@@ -5,6 +5,7 @@
  */
 
 #include <chrono>
+#include <cinttypes>
 #include <format>
 
 #include "Legacy2Aidl.h"
@@ -96,13 +97,13 @@ ndk::ScopedAStatus Session::generateChallenge() {
     }
     uint64_t challenge = mDevice->generate_challenge(mDevice);
 #endif
-    ALOGI("generateChallenge: %lu", challenge);
+    ALOGI("generateChallenge: %" PRIu64, challenge);
 
     return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus Session::revokeChallenge(int64_t challenge) {
-    ALOGI("revokeChallenge: %ld", challenge);
+    ALOGI("revokeChallenge: %" PRId64, challenge);
 
 #ifndef IMPL_V2
     if (!mDevice || !mDevice->post_enroll) {
@@ -124,7 +125,7 @@ ndk::ScopedAStatus Session::revokeChallenge(int64_t challenge) {
 
 ndk::ScopedAStatus Session::enroll(const HardwareAuthToken& hat,
                                    std::shared_ptr<ICancellationSignal>* out) {
-    if (!mDevice || !mDevice->enroll) {
+    if (isClosed() || !mDevice || !mDevice->enroll) {
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
     }
     hw_auth_token_t authToken;
@@ -149,6 +150,9 @@ ndk::ScopedAStatus Session::enroll(const HardwareAuthToken& hat,
 
 ndk::ScopedAStatus Session::authenticate(int64_t operationId,
                                          std::shared_ptr<ICancellationSignal>* out) {
+    if (isClosed()) {
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+    }
     if (checkSensorLockout()) {
         *out = SharedRefBase::make<CancellationSignal>(ref<Session>());
         return ndk::ScopedAStatus::ok();
@@ -224,7 +228,7 @@ ndk::ScopedAStatus Session::getAuthenticatorId() {
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
     }
     uint64_t auth_id = mDevice->get_authenticator_id(mDevice);
-    ALOGI("getAuthenticatorId: %lu", auth_id);
+    ALOGI("getAuthenticatorId: %" PRIu64, auth_id);
 #ifndef IMPL_V2
     if (mCb) {
         mCb->onAuthenticatorIdRetrieved(auth_id);
@@ -248,11 +252,14 @@ ndk::ScopedAStatus Session::invalidateAuthenticatorId() {
     }
     uint64_t auth_id = mDevice->invalidate_authenticator_id(mDevice);
 #endif
-    ALOGI("invalidateAuthenticatorId: %lu", auth_id);
+    ALOGI("invalidateAuthenticatorId: %" PRIu64, auth_id);
     return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus Session::resetLockout(const HardwareAuthToken& hat) {
+    if (isClosed()) {
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+    }
 #ifdef IMPL_V2
     if (!mDevice || !mDevice->reset_lockout) {
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
@@ -339,7 +346,7 @@ ndk::ScopedAStatus Session::cancel() {
         return ndk::ScopedAStatus::ok();
     }
     bool wasActive = mHasActiveOperation.exchange(false);
-    if (wasActive && mUdfpsHandler) {
+    if (mUdfpsHandler) {
         mUdfpsHandler->cancel();
     }
 
@@ -350,6 +357,9 @@ ndk::ScopedAStatus Session::cancel() {
     int ret = mDevice->cancel(mDevice);
 
     if (ret == 0) {
+        if (!wasActive && mCb) {
+            mCb->onError(Error::CANCELED, 0);
+        }
         return ndk::ScopedAStatus::ok();
     }
 
@@ -394,7 +404,7 @@ ndk::ScopedAStatus Session::closeInternal(bool fromDeathCallback) {
         }
     }
 
-    if (mCb) {
+    if (!fromDeathCallback && mCb) {
         mCb->onSessionClosed();
     }
 
@@ -429,9 +439,8 @@ binder_status_t Session::linkToDeath(AIBinder* binder) {
         }
         auto* cookie = new DeathCookie{ref<Session>()};
         status = AIBinder_linkToDeath(binder, mDeathRecipient, cookie);
-        if (status != STATUS_OK) {
-            delete cookie;
-        } else {
+        // On error, AIBinder_linkToDeath already invokes onClientUnlinked(cookie).
+        if (status == STATUS_OK) {
             AIBinder_incStrong(binder);
             mLinkedBinder.set(binder);
             mDeathCookie = cookie;
@@ -535,7 +544,7 @@ bool Session::checkSensorLockout() {
         return true;
     }
     if (lockoutMode == LockoutTracker::LockoutMode::kTimed) {
-        ALOGE("Fail: lockout timed: %ld", timeLeft);
+        ALOGE("Fail: lockout timed: %" PRId64, timeLeft);
         if (mCb) {
             mCb->onLockoutTimed(timeLeft);
         }
@@ -547,9 +556,12 @@ bool Session::checkSensorLockout() {
     return false;
 }
 
-void Session::clearLockout(bool clearAttemptCounter) {
+void Session::clearLockout(bool clearAttemptCounter, std::optional<uint64_t> timerGen) {
     {
         std::lock_guard<std::mutex> lock(mLockoutMutex);
+        if (timerGen.has_value() && *timerGen != mLockoutTimerGeneration) {
+            return;
+        }
         mLockoutTracker.reset(clearAttemptCounter);
         mIsLockoutTimerAborted = true;
         mLockoutCv.notify_all();
@@ -572,18 +584,22 @@ void Session::startLockoutTimer(int64_t timeout) {
         if (mLockoutTimerThread.joinable()) {
             oldThread = std::move(mLockoutTimerThread);
         }
+        const uint64_t gen = ++mLockoutTimerGeneration;
         mIsLockoutTimerStarted = true;
         mIsLockoutTimerAborted = false;
-        mLockoutTimerThread = std::thread([this, timeout]() {
+        mLockoutTimerThread = std::thread([this, timeout, gen]() {
             std::unique_lock<std::mutex> lock(mLockoutMutex);
-            mLockoutCv.wait_for(lock, std::chrono::milliseconds(timeout),
-                                [this]() { return mIsLockoutTimerAborted; });
-            bool shouldClear = !mIsLockoutTimerAborted;
-            mIsLockoutTimerStarted = false;
-            mIsLockoutTimerAborted = false;
+            mLockoutCv.wait_for(lock, std::chrono::milliseconds(timeout), [this, gen]() {
+                return mIsLockoutTimerAborted || gen != mLockoutTimerGeneration;
+            });
+            bool shouldClear = !mIsLockoutTimerAborted && gen == mLockoutTimerGeneration;
+            if (gen == mLockoutTimerGeneration) {
+                mIsLockoutTimerStarted = false;
+                mIsLockoutTimerAborted = false;
+            }
             lock.unlock();
             if (shouldClear && !isClosed()) {
-                clearLockout(false);
+                clearLockout(false, gen);
             }
         });
     }
@@ -675,6 +691,8 @@ void Session::notify(const fingerprint_msg_t* msg) {
                 if (mCb) {
                     mCb->onEnrollmentsRemoved(enrollments);
                 }
+            } else if (msg->data.removed.remaining_templates == 0 && mCb) {
+                mCb->onEnrollmentsRemoved({});
             }
 #else
             std::vector<int32_t> enrollments;
@@ -703,26 +721,26 @@ void Session::notify(const fingerprint_msg_t* msg) {
                 HardwareAuthToken authToken;
                 translate(hat, authToken);
 
+                {
+                    std::lock_guard<std::mutex> lock(mLockoutMutex);
+                    mLockoutTracker.reset(true);
+                }
                 if (mUdfpsHandler) {
                     mUdfpsHandler->onAuthenticationSucceeded();
                 }
                 if (mCb) {
                     mCb->onAuthenticationSucceeded(msg->data.authenticated.finger.fid, authToken);
                 }
+            } else {
                 {
                     std::lock_guard<std::mutex> lock(mLockoutMutex);
-                    mLockoutTracker.reset(true);
+                    mLockoutTracker.addFailedAttempt();
                 }
-            } else {
                 if (mUdfpsHandler) {
                     mUdfpsHandler->onAuthenticationFailed();
                 }
                 if (mCb) {
                     mCb->onAuthenticationFailed();
-                }
-                {
-                    std::lock_guard<std::mutex> lock(mLockoutMutex);
-                    mLockoutTracker.addFailedAttempt();
                 }
                 checkSensorLockout();
             }
@@ -761,25 +779,25 @@ void Session::notify(const fingerprint_msg_t* msg) {
         } break;
 #ifdef IMPL_V2
         case FINGERPRINT_CHALLENGE_GENERATED: {
-            ALOGD("onChallengeGenerated(%lu)", msg->data.challenge.value);
+            ALOGD("onChallengeGenerated(%" PRIu64 ")", msg->data.challenge.value);
             if (mCb) {
                 mCb->onChallengeGenerated(msg->data.challenge.value);
             }
         } break;
         case FINGERPRINT_CHALLENGE_REVOKED: {
-            ALOGD("onChallengeRevoked(%lu)", msg->data.challenge.value);
+            ALOGD("onChallengeRevoked(%" PRIu64 ")", msg->data.challenge.value);
             if (mCb) {
                 mCb->onChallengeRevoked(msg->data.challenge.value);
             }
         } break;
         case FINGERPRINT_AUTHENTICATOR_ID_RETRIEVED: {
-            ALOGD("onAuthenticatorIdRetrieved(%lu)", msg->data.authenticator.id);
+            ALOGD("onAuthenticatorIdRetrieved(%" PRIu64 ")", msg->data.authenticator.id);
             if (mCb) {
                 mCb->onAuthenticatorIdRetrieved(msg->data.authenticator.id);
             }
         } break;
         case FINGERPRINT_AUTHENTICATOR_ID_INVALIDATED: {
-            ALOGD("onAuthenticatorIdInvalidated(%lu)", msg->data.authenticator.id);
+            ALOGD("onAuthenticatorIdInvalidated(%" PRIu64 ")", msg->data.authenticator.id);
             if (mCb) {
                 mCb->onAuthenticatorIdInvalidated(msg->data.authenticator.id);
             }
