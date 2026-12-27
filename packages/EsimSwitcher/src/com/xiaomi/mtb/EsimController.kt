@@ -77,17 +77,19 @@ class EsimController private constructor(private val context: Context) {
         return (callMiRilHookMethod("onGetEsimStatus", -1) as? Int ?: -1) == 0
     }
 
-    fun setEsimEnabled(isEnabled: Boolean) {
-        if (DEBUG) Log.d(TAG, "setEsimEnabled, isEnabled = $isEnabled")
-        val powerOffRet = callMiRilHookMethod("onHookUimPowerReqEx", false, 0, 2, -1)
-        val setStatusRet = callMiRilHookMethod("onSetEsimStatus", -1, if (isEnabled) 0 else 1, true)
-        val powerOnRet =
-            callMiRilHookMethod("onHookUimPowerReqEx", false, 1, 2, if (isEnabled) 1 else 0)
-        Log.i(
-            TAG,
-            "setEsimEnabled($isEnabled): powerOff=$powerOffRet, setStatus=$setStatusRet, powerOn=$powerOnRet",
-        )
-    }
+    fun setEsimEnabled(isEnabled: Boolean) =
+        synchronized(hookLock) {
+            if (DEBUG) Log.d(TAG, "setEsimEnabled, isEnabled = $isEnabled")
+            val powerOffRet = callMiRilHookMethod("onHookUimPowerReqEx", false, 0, 2, -1)
+            val setStatusRet =
+                callMiRilHookMethod("onSetEsimStatus", -1, if (isEnabled) 0 else 1, true)
+            val powerOnRet =
+                callMiRilHookMethod("onHookUimPowerReqEx", false, 1, 2, if (isEnabled) 1 else 0)
+            Log.i(
+                TAG,
+                "setEsimEnabled($isEnabled): powerOff=$powerOffRet, setStatus=$setStatusRet, powerOn=$powerOnRet",
+            )
+        }
 
     private fun setupHook() =
         synchronized(hookLock) {
