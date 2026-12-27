@@ -199,6 +199,15 @@ bool AuthEngine::loadSymbols() {
         mLib = lib;
     } else {
         dlclose(lib);
+        initLicense = nullptr;
+        authInit = nullptr;
+        authDeinit = nullptr;
+        authReset = nullptr;
+        setFaceOrientation = nullptr;
+        setImageNumber = nullptr;
+        authEnroll = nullptr;
+        authUnlock = nullptr;
+        deleteFace = nullptr;
     }
     return ok;
 }

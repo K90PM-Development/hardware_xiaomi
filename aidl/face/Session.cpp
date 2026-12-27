@@ -12,6 +12,7 @@
 #include <android-base/parseint.h>
 #include <android-base/strings.h>
 #include <android/native_window_aidl.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <util/CancellationSignal.h>
 
@@ -99,6 +100,11 @@ bool saveEnrollments(const Enrollments& enrollments) {
     if (!::android::base::WriteStringToFile(content, tmpPath)) {
         unlink(tmpPath.c_str());
         return false;
+    }
+    int fd = open(tmpPath.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        fsync(fd);
+        close(fd);
     }
     if (rename(tmpPath.c_str(), kEnrollmentsFile) != 0) {
         unlink(tmpPath.c_str());
@@ -508,7 +514,9 @@ ndk::ScopedAStatus Session::resetLockout(const keymaster::HardwareAuthToken&) {
 }
 
 ndk::ScopedAStatus Session::close() {
-    mClosed = true;
+    if (mClosed.exchange(true)) {
+        return ndk::ScopedAStatus::ok();
+    }
     std::unique_ptr<WorkerThread> worker;
     {
         std::lock_guard lock(mWorkerMutex);
