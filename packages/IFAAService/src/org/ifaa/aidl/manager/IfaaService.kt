@@ -126,7 +126,7 @@ class IfaaService : Service() {
             ?: synchronized(serviceLock) {
                 _mlipayService
                     ?: runCatching {
-                            IMlipayService.getService(true)?.also {
+                            IMlipayService.getService(true)?.takeIf {
                                 it.linkToDeath(mlipayServiceDeathRecipient, 0)
                             }
                         }
