@@ -266,44 +266,45 @@ Return<Result> HalProxy::initializeCommon(
     // again we do not get new events until after initialize resets the subhals.
     disableAllSensors();
 
-    // Clears the queue if any events were pending write before.
-    {
-        std::lock_guard<std::mutex> queueLock(mEventQueueWriteMutex);
-        mPendingWriteEventsQueue = std::queue<std::pair<std::vector<V2_1::Event>, size_t>>();
-        mSizePendingWriteEventsQueue = 0;
-    }
-
     // Clears previously connected dynamic sensors
     {
         std::lock_guard<std::mutex> dynamicSensorsLock(mDynamicSensorsMutex);
         mDynamicSensors.clear();
+        mDynamicSensorsCallback = sensorsCallback;
     }
 
-    mDynamicSensorsCallback = sensorsCallback;
+    // Clears the queue and replaces FMQs/flags under mEventQueueWriteMutex so any subHAL
+    // thread finishing postEventsToMessageQueue() cannot race with replacement or deletion.
+    {
+        std::lock_guard<std::mutex> queueLock(mEventQueueWriteMutex);
+        mPendingWriteEventsQueue = std::queue<std::pair<std::vector<V2_1::Event>, size_t>>();
+        mSizePendingWriteEventsQueue = 0;
 
-    // Create the Event FMQ from the eventQueueDescriptor. Reset the read/write positions.
-    mEventQueue = std::move(eventQueue);
+        // Create the Event FMQ from the eventQueueDescriptor. Reset the read/write positions.
+        mEventQueue = std::move(eventQueue);
 
-    // Create the Wake Lock FMQ that is used by the framework to communicate whenever WAKE_UP
-    // events have been successfully read and handled by the framework.
-    mWakeLockQueue = std::move(wakeLockQueue);
+        // Create the Wake Lock FMQ that is used by the framework to communicate whenever WAKE_UP
+        // events have been successfully read and handled by the framework.
+        mWakeLockQueue = std::move(wakeLockQueue);
 
-    if (mEventQueueFlag != nullptr) {
-        EventFlag::deleteEventFlag(&mEventQueueFlag);
-    }
-    if (mWakelockQueueFlag != nullptr) {
-        EventFlag::deleteEventFlag(&mWakelockQueueFlag);
-    }
-    if (mEventQueue->getEventFlagWord() == nullptr ||
-        EventFlag::createEventFlag(mEventQueue->getEventFlagWord(), &mEventQueueFlag) != OK) {
-        EventFlag::deleteEventFlag(&mEventQueueFlag);
-        return Result::BAD_VALUE;
-    }
-    if (mWakeLockQueue->getEventFlagWord() == nullptr ||
-        EventFlag::createEventFlag(mWakeLockQueue->getEventFlagWord(), &mWakelockQueueFlag) != OK) {
-        EventFlag::deleteEventFlag(&mEventQueueFlag);
-        EventFlag::deleteEventFlag(&mWakelockQueueFlag);
-        return Result::BAD_VALUE;
+        if (mEventQueueFlag != nullptr) {
+            EventFlag::deleteEventFlag(&mEventQueueFlag);
+        }
+        if (mWakelockQueueFlag != nullptr) {
+            EventFlag::deleteEventFlag(&mWakelockQueueFlag);
+        }
+        if (mEventQueue->getEventFlagWord() == nullptr ||
+            EventFlag::createEventFlag(mEventQueue->getEventFlagWord(), &mEventQueueFlag) != OK) {
+            EventFlag::deleteEventFlag(&mEventQueueFlag);
+            return Result::BAD_VALUE;
+        }
+        if (mWakeLockQueue->getEventFlagWord() == nullptr ||
+            EventFlag::createEventFlag(mWakeLockQueue->getEventFlagWord(), &mWakelockQueueFlag) !=
+                    OK) {
+            EventFlag::deleteEventFlag(&mEventQueueFlag);
+            EventFlag::deleteEventFlag(&mWakelockQueueFlag);
+            return Result::BAD_VALUE;
+        }
     }
 
     mThreadsRun.store(true);
@@ -478,6 +479,7 @@ Return<void> HalProxy::debug(const hidl_handle& fd, const hidl_vec<hidl_string>&
 Return<void> HalProxy::onDynamicSensorsConnected(const hidl_vec<SensorInfo>& dynamicSensorsAdded,
                                                  int32_t subHalIndex) {
     std::vector<SensorInfo> sensors;
+    std::shared_ptr<ISensorsCallback> callback;
     {
         std::lock_guard<std::mutex> lock(mDynamicSensorsMutex);
         for (SensorInfo sensor : dynamicSensorsAdded) {
@@ -490,9 +492,10 @@ Return<void> HalProxy::onDynamicSensorsConnected(const hidl_vec<SensorInfo>& dyn
                 sensors.push_back(sensor);
             }
         }
+        callback = mDynamicSensorsCallback;
     }
-    if (mDynamicSensorsCallback != nullptr) {
-        mDynamicSensorsCallback->onDynamicSensorsConnected(sensors);
+    if (callback != nullptr) {
+        callback->onDynamicSensorsConnected(sensors);
     }
     return Return<void>();
 }
@@ -501,6 +504,7 @@ Return<void> HalProxy::onDynamicSensorsDisconnected(
         const hidl_vec<int32_t>& dynamicSensorHandlesRemoved, int32_t subHalIndex) {
     // TODO(b/143302327): Block this call until all pending events are flushed from queue
     std::vector<int32_t> sensorHandles;
+    std::shared_ptr<ISensorsCallback> callback;
     {
         std::lock_guard<std::mutex> lock(mDynamicSensorsMutex);
         for (int32_t sensorHandle : dynamicSensorHandlesRemoved) {
@@ -514,9 +518,10 @@ Return<void> HalProxy::onDynamicSensorsDisconnected(
                 }
             }
         }
+        callback = mDynamicSensorsCallback;
     }
-    if (mDynamicSensorsCallback != nullptr) {
-        mDynamicSensorsCallback->onDynamicSensorsDisconnected(sensorHandles);
+    if (callback != nullptr) {
+        callback->onDynamicSensorsDisconnected(sensorHandles);
     }
     return Return<void>();
 }

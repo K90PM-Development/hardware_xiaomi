@@ -22,7 +22,9 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <thread>
 #include <cstdio>
 #include <cstring>
 
@@ -418,9 +420,14 @@ void SysfsPollingOneShotSensor::run() {
                 mStopThread = true;
                 continue;
             }
-            if ((mPolls[1].revents & (POLLPRI | POLLERR)) != 0 && readFd(mPollFd)) {
-                activate(false, false, false);
-                mCallback->postEvents(readEvents(), isWakeUpSensor());
+            if ((mPolls[1].revents & (POLLPRI | POLLERR)) != 0) {
+                if (readFd(mPollFd)) {
+                    activate(false, false, false);
+                    mCallback->postEvents(readEvents(), isWakeUpSensor());
+                } else if ((mPolls[1].revents & POLLERR) != 0) {
+                    // Avoid spinning at 100% CPU if the sysfs node permanently asserts POLLERR.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
             }
         }
     }
