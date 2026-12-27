@@ -187,8 +187,6 @@ class KeyHandler(private val context: Context) : DeviceKeyHandler {
     }
 
     private fun onInputDevicesUpdated() {
-        var shouldUpdateImeWatcherServiceState = false
-
         var connected = false
 
         for (deviceId in inputManager.inputDeviceIds) {
@@ -204,12 +202,8 @@ class KeyHandler(private val context: Context) : DeviceKeyHandler {
         synchronized(keyboardStateLock) {
             if (connected != this.isXiaomiPadKeyboardConnected) {
                 this.isXiaomiPadKeyboardConnected = connected
-                shouldUpdateImeWatcherServiceState = true
+                updateImeWatcherServiceState(connected)
             }
-        }
-
-        if (shouldUpdateImeWatcherServiceState) {
-            updateImeWatcherServiceState(connected)
         }
     }
 

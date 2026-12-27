@@ -85,52 +85,42 @@ class ImeWatcherService : AccessibilityService() {
                     mainHandler.removeCallbacks(it)
                     pendingEnableRunnable = null
                 }
-            }
 
-            if (enabled) {
-                packageManager.setComponentEnabledSetting(
-                    component,
-                    PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
-                    PackageManager.DONT_KILL_APP,
-                )
+                if (enabled) {
+                    packageManager.setComponentEnabledSetting(
+                        component,
+                        PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                        PackageManager.DONT_KILL_APP,
+                    )
 
-                var attempts = 0
-                val checkInstalled =
-                    object : Runnable {
-                        override fun run() {
-                            synchronized(pendingLock) {
-                                if (pendingEnableRunnable !== this) return
-                            }
-                            if (accessibilityManager.isServiceInstalled(component)) {
+                    var attempts = 0
+                    val checkInstalled =
+                        object : Runnable {
+                            override fun run() {
                                 synchronized(pendingLock) {
                                     if (pendingEnableRunnable !== this) return
-                                    pendingEnableRunnable = null
-                                }
-                                setServiceEnabledInSettings(appContext, component, true)
-                            } else if (++attempts < MAX_INSTALL_CHECK_ATTEMPTS) {
-                                synchronized(pendingLock) {
-                                    if (pendingEnableRunnable !== this) return
-                                    mainHandler.postDelayed(this, INSTALL_CHECK_INTERVAL_MS)
-                                }
-                            } else {
-                                synchronized(pendingLock) {
-                                    if (pendingEnableRunnable === this) {
+                                    if (accessibilityManager.isServiceInstalled(component)) {
+                                        pendingEnableRunnable = null
+                                        setServiceEnabledInSettings(appContext, component, true)
+                                    } else if (++attempts < MAX_INSTALL_CHECK_ATTEMPTS) {
+                                        mainHandler.postDelayed(this, INSTALL_CHECK_INTERVAL_MS)
+                                    } else {
                                         pendingEnableRunnable = null
                                     }
                                 }
                             }
                         }
-                    }
 
-                synchronized(pendingLock) { pendingEnableRunnable = checkInstalled }
-                checkInstalled.run()
-            } else {
-                setServiceEnabledInSettings(appContext, component, false)
-                packageManager.setComponentEnabledSetting(
-                    component,
-                    PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
-                    PackageManager.DONT_KILL_APP,
-                )
+                    pendingEnableRunnable = checkInstalled
+                    mainHandler.post(checkInstalled)
+                } else {
+                    setServiceEnabledInSettings(appContext, component, false)
+                    packageManager.setComponentEnabledSetting(
+                        component,
+                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                        PackageManager.DONT_KILL_APP,
+                    )
+                }
             }
         }
 
